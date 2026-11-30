@@ -87,6 +87,10 @@ class ProcessEvent:
     cpu_pct:    Optional[float]   = None
     mem_pct:    Optional[float]   = None
     reason:     Optional[str]     = None     # para SUSPICIOUS
+    # Tipos de motivo (exe_dir, miner, memfd...) e nº de outros processos do
+    # mesmo executável que foram juntados neste alerta (rodada 2026-11-30).
+    reason_kinds: tuple[str, ...] = ()
+    aggregated:   int             = 0
 
 
 # Union type que circula na fila interna do monitor
