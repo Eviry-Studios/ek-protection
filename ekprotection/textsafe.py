@@ -14,7 +14,11 @@ usando o caminho original.
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Any
+
+# Controle, formatação (inclui inversão de direção), surrogate e quebras Unicode.
+_UNPRINTABLE = {"Cc", "Cf", "Cs", "Zl", "Zp"}
 
 
 def safe_text(value: str) -> str:
@@ -40,3 +44,15 @@ def safe_obj(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [safe_obj(v) for v in value]
     return value
+
+
+def one_line(value: str) -> str:
+    """
+    Texto de uma linha para relatório e terminal: quebra de linha, ESC e
+    afins aparecem escritos (``\\n``, ``\\x1b``) em vez de agir.
+    """
+    return "".join(
+        ch.encode("unicode_escape").decode("ascii")
+        if unicodedata.category(ch) in _UNPRINTABLE else ch
+        for ch in safe_text(value)
+    )
