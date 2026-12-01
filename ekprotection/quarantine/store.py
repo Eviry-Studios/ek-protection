@@ -13,9 +13,12 @@ import json
 import logging
 import sqlite3
 import threading
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib  import Path
 from typing   import Optional
+
+from ekprotection.textsafe import safe_obj, safe_text
 
 from .models import QuarantineEntry, QuarantineReason, QuarantineStatus
 
@@ -83,6 +86,15 @@ class QuarantineStore:
 
     def add(self, entry: QuarantineEntry) -> QuarantineEntry:
         assert self._conn
+        # Nome fora de UTF-8 não entra no SQLite (ver textsafe): o arquivo
+        # ficava fora da quarentena. Grava o byte como texto "\\xff".
+        entry = replace(
+            entry,
+            original_path = safe_text(entry.original_path),
+            threat_type   = safe_obj(entry.threat_type),
+            process_name  = safe_obj(entry.process_name),
+            comment       = safe_obj(entry.comment),
+        )
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO quarantine
@@ -129,7 +141,7 @@ class QuarantineStore:
                    WHERE quarantine_id=?""",
                 (
                     status.value,
-                    restored_to,
+                    safe_obj(restored_to),
                     restored_at.isoformat() if restored_at else None,
                     quarantine_id,
                 ),

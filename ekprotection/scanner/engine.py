@@ -193,6 +193,7 @@ class ScanEngine:
 
     def scan_file(
         self, path: str | Path, heuristic_rules: Optional[frozenset[str]] = None,
+        allow_quarantine: bool = True,
     ) -> FileScanResult:
         """
         Escaneia um arquivo e retorna FileScanResult.
@@ -215,8 +216,15 @@ class ScanEngine:
             )
 
         # Auto-quarentena para ameaças críticas
+        # allow_quarantine=False: pedido pelo socket por quem não é root. A
+        # quarentena remove o arquivo como root, então ele só recebe o laudo.
         if result.is_critical and self._auto_quar and self._quar:
-            self._auto_quarantine(result)
+            if allow_quarantine:
+                self._auto_quarantine(result)
+            else:
+                logger.warning(
+                    "Quarentena não aplicada (scan pedido sem root): %s", result.path
+                )
 
         # Log da detecção (heurística + scanner), uma vez por detecção
         h = result.heuristic
@@ -433,6 +441,7 @@ class ScanEngine:
         paths:       list[str],
         recursive:   bool                      = True,
         progress_cb: Optional[Callable[[str], None]] = None,
+        allow_quarantine: bool                 = True,
     ) -> ScanReport:
         """
         Escaneia uma lista de paths (arquivos ou diretórios).
@@ -442,7 +451,10 @@ class ScanEngine:
         files  = list(self._iter_files(paths, recursive))
 
         with ThreadPoolExecutor(max_workers=self._threads) as pool:
-            future_to_path = {pool.submit(self.scan_file, f): f for f in files}
+            future_to_path = {
+                pool.submit(self.scan_file, f, allow_quarantine=allow_quarantine): f
+                for f in files
+            }
             for future in as_completed(future_to_path):
                 fpath = future_to_path[future]
                 if progress_cb:
@@ -458,17 +470,25 @@ class ScanEngine:
         self._log_scan_complete(report)
         return report
 
-    def scan_quick(self, progress_cb: Optional[Callable[[str], None]] = None) -> ScanReport:
+    def scan_quick(
+        self, progress_cb: Optional[Callable[[str], None]] = None,
+        allow_quarantine: bool = True,
+    ) -> ScanReport:
         """Scan rápido: apenas os paths configurados em scanner.quick_scan_paths."""
         paths  = self.config.get("scanner.quick_scan_paths", ["/home", "/tmp", "/var/tmp"])
-        report = self.scan_paths(paths, recursive=True, progress_cb=progress_cb)
+        report = self.scan_paths(paths, recursive=True, progress_cb=progress_cb,
+                                 allow_quarantine=allow_quarantine)
         report.scan_type = "quick"
         return report
 
-    def scan_full(self, progress_cb: Optional[Callable[[str], None]] = None) -> ScanReport:
+    def scan_full(
+        self, progress_cb: Optional[Callable[[str], None]] = None,
+        allow_quarantine: bool = True,
+    ) -> ScanReport:
         """Scan completo: paths configurados em monitor.paths."""
         paths  = self.config.get("monitor.paths", ["/home", "/tmp"])
-        report = self.scan_paths(paths, recursive=True, progress_cb=progress_cb)
+        report = self.scan_paths(paths, recursive=True, progress_cb=progress_cb,
+                                 allow_quarantine=allow_quarantine)
         report.scan_type = "full"
         return report
 

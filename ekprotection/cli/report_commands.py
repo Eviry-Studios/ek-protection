@@ -109,7 +109,8 @@ def cmd_report_txt(
         out = gen.generate(output, fmt="txt", since_hours=hours)
     print_success(f"Relatório TXT gerado: [ekp.path]{out}[/ekp.path]")
     # Exibe inline se for pequeno
-    content = out.read_text()
+    content = out.read_text(encoding="utf-8")
     if len(content) < 3000:
         console.print()
-        console.print(f"[dim]{content}[/dim]")
+        # markup=False: "[...]" num nome de arquivo não é formatação.
+        console.print(content, style="dim", markup=False, highlight=False)

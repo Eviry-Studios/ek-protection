@@ -21,9 +21,17 @@ from __future__ import annotations
 
 import json
 import os
+from html     import escape
 from datetime import datetime, timedelta
 from pathlib  import Path
 from typing   import Any, Optional
+
+from ekprotection.textsafe import one_line
+
+
+def _cell(value: Any, limit: int = 80) -> str:
+    """Valor vindo de arquivo/processo → texto HTML (corta antes de escapar)."""
+    return escape(one_line(str(value))[:limit])
 
 
 class ReportGenerator:
@@ -165,7 +173,7 @@ class ReportGenerator:
     def _write_txt(self, path: Path, data: dict, title: str) -> None:
         lines = [
             "=" * 70,
-            f"  {title}",
+            f"  {one_line(title)}",
             "=" * 70,
             f"  Gerado em:     {data['generated_at']}",
             f"  Período:       Últimas {data['since_hours']}h",
@@ -183,9 +191,9 @@ class ReportGenerator:
         if threats:
             lines += ["── AMEAÇAS DETECTADAS ─────────────────────────────────────────────"]
             for t in threats[:20]:
-                ts   = t.get("timestamp", "")[:19]
-                msg  = t.get("message",   "")[:60]
-                fp   = t.get("file_path", "") or ""
+                ts   = one_line(t.get("timestamp", ""))[:19]
+                msg  = one_line(t.get("message",   ""))[:60]
+                fp   = one_line(t.get("file_path", "") or "")
                 lines.append(f"  [{ts}] {msg}")
                 if fp:
                     lines.append(f"            {fp}")
@@ -195,10 +203,10 @@ class ReportGenerator:
         if quar:
             lines += ["── QUARENTENA ATIVA ───────────────────────────────────────────────"]
             for q in quar[:10]:
-                lines.append(
+                lines.append(one_line(
                     f"  #{q.get('id','')}  {q.get('original_path','')}  "
                     f"[{q.get('risk_level','?')}]  {q.get('reason','')}"
-                )
+                ))
             lines.append("")
 
         lines += ["=" * 70, "  Fim do relatório EK-Protection", "=" * 70]
@@ -243,7 +251,7 @@ class ReportGenerator:
             html = ""
             for item in items[:50]:
                 html += "<tr>" + "".join(
-                    f"<td>{str(item.get(k, '—'))[:80]}</td>" for k in keys
+                    f"<td>{_cell(item.get(k, '—'))}</td>" for k in keys
                 ) + "</tr>"
             return html
 
@@ -257,7 +265,7 @@ class ReportGenerator:
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{title}</title>
+<title>{escape(title)}</title>
 <style>
   :root {{
     --bg:      #09090b;
@@ -312,7 +320,7 @@ class ReportGenerator:
 <header>
   {logo_tag}
   <div>
-    <h1>{title}</h1>
+    <h1>{escape(title)}</h1>
     <div class="meta">
       Gerado em {data['generated_at'][:19].replace('T',' ')} UTC
       &nbsp;·&nbsp; Período: últimas {data['since_hours']}h
@@ -374,8 +382,8 @@ class ReportGenerator:
     <thead><tr><th>Nível</th><th>Quantidade</th></tr></thead>
     <tbody>
       {"".join(
-        f'<tr><td><span class="badge badge-{lvl.lower()}">{lvl}</span></td>'
-        f'<td>{cnt}</td></tr>'
+        f'<tr><td><span class="badge badge-{_cell(lvl).lower()}">{_cell(lvl)}</span></td>'
+        f'<td>{_cell(cnt)}</td></tr>'
         for lvl, cnt in by_level.items()
       ) or '<tr><td colspan="2" class="empty">Sem dados.</td></tr>'}
     </tbody>
