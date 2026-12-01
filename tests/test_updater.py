@@ -498,7 +498,7 @@ class TestIPCServerDispatch:
     @pytest.mark.asyncio
     async def test_dispatch_stop(self) -> None:
         server = self._make_server()
-        resp   = await server._dispatch({"cmd": "stop"})
+        resp   = await server._dispatch({"cmd": "stop"}, privileged=True)
         parsed = json.loads(resp.decode().strip())
         assert parsed["ok"]   is True
         assert parsed["data"] == "stopping"

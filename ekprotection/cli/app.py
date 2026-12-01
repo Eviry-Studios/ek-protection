@@ -179,10 +179,14 @@ def cmd_stop(config: Optional[str] = typer.Option(None, "--config", "-c")) -> No
         return
 
     try:
-        client.send("stop")
-        print_success("Sinal de parada enviado ao daemon.")
+        resp = client.send("stop")
     except ConnectionError as exc:
         print_error(str(exc))
+        raise typer.Exit(1)
+    if not resp.get("ok"):
+        print_error(resp.get("error", "Daemon recusou a parada."))
+        raise typer.Exit(1)
+    print_success("Sinal de parada enviado ao daemon.")
 
 
 @config_app.command("show")

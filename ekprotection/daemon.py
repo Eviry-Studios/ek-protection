@@ -41,7 +41,10 @@ import json
 import logging
 import os
 import signal
+import socket
+import struct
 import sys
+from functools import partial
 from pathlib import Path
 from typing  import Any, Callable, Optional
 
@@ -83,6 +86,29 @@ def _stream(event: str, data: Any) -> bytes:
 # request/response de 1 linha só do resto do protocolo.
 _STREAMING_COMMANDS = {"scan_quick", "scan_full", "scan_paths"}
 
+# Comandos que mudam o daemon. O grupo ek-protection abre o socket para
+# consultar e escanear; controlar o antivírus continua sendo de root.
+_PRIVILEGED_COMMANDS = {"stop", "reload", "update"}
+
+
+def _peer_uid(writer: Any) -> Optional[int]:
+    """uid de quem está do outro lado do socket, informado pelo kernel."""
+    sock = writer.get_extra_info("socket")
+    if sock is None or not hasattr(socket, "SO_PEERCRED"):
+        return None
+    try:
+        fmt = "iII"   # pid, uid, gid
+        raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                              struct.calcsize(fmt))
+        return struct.unpack(fmt, raw)[1]
+    except (OSError, struct.error):
+        return None
+
+
+def _is_privileged(uid: Optional[int]) -> bool:
+    """Root ou o próprio dono do daemon. Sem identidade, não."""
+    return uid is not None and uid in (0, os.geteuid())
+
 
 # ---------------------------------------------------------------------------
 # Servidor IPC
@@ -115,7 +141,8 @@ class IPCServer:
         # Permissões do socket: root (dono) + grupo ek-protection podem
         # ler/escrever. Isso permite que usuários no grupo "ek-protection"
         # rodem `ekp status`, `ekp scan file`, etc. SEM precisar de sudo,
-        # enquanto root continua controlando start/stop/auth/quarantine.
+        # enquanto root continua controlando start/stop/auth/quarantine
+        # (conferido por comando em _dispatch, via SO_PEERCRED).
         try:
             os.chmod(self._socket_path, 0o660)
         except OSError:
@@ -167,10 +194,17 @@ class IPCServer:
                 await writer.drain()
                 return
 
+            uid        = _peer_uid(writer)
+            privileged = _is_privileged(uid)
             if request.get("cmd", "") in _STREAMING_COMMANDS:
-                await self._dispatch_stream(request, writer)
+                await self._dispatch_stream(request, writer, privileged)
             else:
-                response = await self._dispatch(request)
+                if request.get("cmd", "") in _PRIVILEGED_COMMANDS and not privileged:
+                    logger.warning(
+                        "Comando '%s' recusado no socket: uid %s não é root.",
+                        request.get("cmd"), uid,
+                    )
+                response = await self._dispatch(request, privileged)
                 writer.write(response)
                 await writer.drain()
 
@@ -194,8 +228,13 @@ class IPCServer:
     # Dispatcher de comandos
     # ------------------------------------------------------------------
 
-    async def _dispatch(self, req: dict) -> bytes:
+    async def _dispatch(self, req: dict, privileged: bool = False) -> bytes:
         cmd = req.get("cmd", "")
+
+        if cmd in _PRIVILEGED_COMMANDS and not privileged:
+            hint = ("sudo systemctl stop ek-protection" if cmd == "stop"
+                    else "o mesmo comando com sudo")
+            return _err(f"Comando '{cmd}' exige root. Use: {hint}.")
 
         if cmd == "status":
             return _ok(self._engine.status())
@@ -213,7 +252,7 @@ class IPCServer:
             return _ok(self._engine.reload())
 
         if cmd == "scan_file":
-            return await self._cmd_scan_file(req)
+            return await self._cmd_scan_file(req, privileged)
 
         if cmd == "update":
             return await self._cmd_update(req)
@@ -242,7 +281,7 @@ class IPCServer:
     # Comandos individuais
     # ------------------------------------------------------------------
 
-    async def _cmd_scan_file(self, req: dict) -> bytes:
+    async def _cmd_scan_file(self, req: dict, privileged: bool) -> bytes:
         path = req.get("path", "")
         if not path:
             return _err("Campo 'path' obrigatório.")
@@ -250,7 +289,9 @@ class IPCServer:
         if not scanner:
             return _err("Scanner não disponível.")
         loop   = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, scanner.scan_file, path)
+        result = await loop.run_in_executor(
+            None, partial(scanner.scan_file, path, allow_quarantine=privileged)
+        )
         return _ok(result.to_dict())
 
     async def _cmd_update(self, req: dict) -> bytes:
@@ -339,7 +380,9 @@ class IPCServer:
         entries = exceptions.list_all(kind=kind, target=target)
         return _ok([e.to_dict() for e in entries])
 
-    async def _dispatch_stream(self, req: dict, writer: asyncio.StreamWriter) -> None:
+    async def _dispatch_stream(
+        self, req: dict, writer: asyncio.StreamWriter, privileged: bool = False,
+    ) -> None:
         """
         Dispatcher dos comandos de scan longo (scan_quick/scan_full/scan_paths).
         Roda o scan numa thread (ScanEngine já usa ThreadPoolExecutor interno),
@@ -362,14 +405,18 @@ class IPCServer:
         def run_scan() -> None:
             try:
                 if cmd == "scan_quick":
-                    report = scanner.scan_quick(progress_cb=progress_cb)
+                    report = scanner.scan_quick(
+                        progress_cb=progress_cb, allow_quarantine=privileged)
                 elif cmd == "scan_full":
-                    report = scanner.scan_full(progress_cb=progress_cb)
+                    report = scanner.scan_full(
+                        progress_cb=progress_cb, allow_quarantine=privileged)
                 else:  # scan_paths
                     paths = req.get("paths") or []
                     if not paths:
                         raise ValueError("Campo 'paths' obrigatório para scan_paths.")
-                    report = scanner.scan_paths(paths, recursive=True, progress_cb=progress_cb)
+                    report = scanner.scan_paths(
+                        paths, recursive=True, progress_cb=progress_cb,
+                        allow_quarantine=privileged)
                     report.scan_type = "paths"
                 loop.call_soon_threadsafe(queue.put_nowait, ("result", report))
             except Exception as exc:
