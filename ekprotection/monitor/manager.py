@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import stat as stat_mod
 import time
 from collections import OrderedDict
@@ -431,9 +432,16 @@ class MonitorManager:
             if event.kind == ProcEventKind.SUSPICIOUS:
                 self._log_event(
                     EventType.PROC_SUSPICIOUS,
-                    f"Processo suspeito: {event.name} (PID {event.pid}) — {event.reason}",
-                    LogLevel.WARNING,
+                    format_proc_suspicious(event),
+                    proc_suspicious_level(event),
                     process=event.name,
+                    file_path=event.exe,
+                    proc_pid=event.pid,
+                    ppid=event.ppid,
+                    username=event.username,
+                    cmdline=_clip_cmdline(event.cmdline),
+                    reason_kinds=list(event.reason_kinds),
+                    aggregated=event.aggregated,
                 )
             # NEW e TERMINATED: apenas debug, muito verboso para INFO
             elif event.kind == ProcEventKind.NEW:
@@ -491,3 +499,68 @@ class MonitorManager:
         if self._canary:
             result["canary"] = self._canary.status()
         return result
+
+
+# ----------------------------------------------------------------------
+# Alerta de processo suspeito (rodada 2026-11-30)
+# ----------------------------------------------------------------------
+
+_CMDLINE_MAX = 300
+
+
+# Segredo na cmdline vai pro journal (grupo systemd-journal lê) e pro
+# Council: mascara `--password=x`, `--token x`, `TOKEN=x` e credencial em
+# URL (`https://user:senha@host`). Por argumento, pra valor com espaço.
+_SECRET_NAME = (r"[\w.-]*(?:pass(?:word|wd|phrase)?|token|secret|api[_-]?key|apikey|auth|"
+                r"private[_-]?key|mnemonic|seed)[\w.-]*")
+_SECRET_FLAG_RE = re.compile(rf"(?i)^-{{1,2}}{_SECRET_NAME}$")
+_SECRET_INLINE_RE = re.compile(rf"(?i)^(-{{0,2}}{_SECRET_NAME}[=:]).+$")
+_URL_CRED_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+):[^@\s/]+@")
+
+
+def _redact_args(cmdline: list[str]) -> list[str]:
+    out: list[str] = []
+    mask_next = False
+    for arg in cmdline:
+        if mask_next:
+            out.append("***")
+            mask_next = False
+            continue
+        if _SECRET_FLAG_RE.match(arg):
+            out.append(arg)
+            mask_next = True
+            continue
+        arg = _SECRET_INLINE_RE.sub(r"\1***", arg)
+        out.append(_URL_CRED_RE.sub(r"\1:***@", arg))
+    return out
+
+
+def _clip_cmdline(cmdline: list[str]) -> str:
+    """cmdline numa linha só, sem segredo óbvio, cortada."""
+    text = " ".join(_redact_args(list(cmdline or [])))
+    text = text.replace("\n", " ").replace("\r", " ")
+    return text if len(text) <= _CMDLINE_MAX else text[:_CMDLINE_MAX] + "…"
+
+
+def proc_suspicious_level(event: ProcessEvent) -> LogLevel:
+    """CRITICAL para minerador na cmdline e exe sem arquivo (memfd); o resto
+    segue WARNING."""
+    from .proc_watcher import CRITICAL_REASON_KINDS
+    if set(event.reason_kinds) & CRITICAL_REASON_KINDS:
+        return LogLevel.CRITICAL
+    return LogLevel.WARNING
+
+
+def format_proc_suspicious(event: ProcessEvent) -> str:
+    who = [f"PID {event.pid}"]
+    if event.ppid is not None:
+        who.append(f"pai {event.ppid}")
+    if event.username:
+        who.append(f"usuário {event.username}")
+    msg = f"Processo suspeito: {event.name} ({', '.join(who)}) — {event.reason}"
+    if event.aggregated:
+        msg += f" [+{event.aggregated} processo(s) do mesmo executável nos últimos 10 min]"
+    cmd = _clip_cmdline(event.cmdline)
+    if cmd:
+        msg += f" | cmd: {cmd}"
+    return msg

@@ -31,6 +31,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from typing import Optional
 
 import psutil
@@ -106,6 +107,13 @@ _DOTNET_RUNTIME_LIB = "/libcoreclr.so"
 _MINER_MIN_SIGNALS = 2
 
 # Limites para alertas
+# Agregação de alertas por executável (rodada 2026-11-30).
+_EXE_AGGREGATE_WINDOW = 600.0   # s
+_EXE_AGGREGATE_MAX    = 1024    # executáveis lembrados (FIFO)
+_NEVER_AGGREGATE      = frozenset({"miner", "memfd", "no_name"})
+# Motivos fortes o bastante pra CRITICAL (a ponte do Council manda na hora).
+CRITICAL_REASON_KINDS = frozenset({"miner", "memfd"})
+
 _CPU_ALERT_PCT    = 80.0   # % de CPU sustentado por 2 ciclos consecutivos
 _NET_CONN_ALERT   = 50     # número de conexões abertas
 
@@ -215,6 +223,8 @@ class ProcWatcher:
         # pid → (create_time, tick da última leitura de maps, achado)
         self._maps_cache: dict[int, tuple[float, int, Optional[str]]] = {}
         self._tick_no = 0
+        # (exe, dev, inode, mtime_ns) → [tipos já alertados, instante, juntados]
+        self._exe_alerted: dict[tuple, list] = {}
         # pid → nº de conexões inet, montado 1x por tick (ver _net_conn_counts).
         # None fora do tick: _check_suspicious chamado direto usa o caminho
         # por processo.
@@ -311,7 +321,10 @@ class ProcWatcher:
                 exe = proc.exe()
                 suspicious_dir = _in_suspicious_dir(exe)
                 if suspicious_dir:
-                    reasons.append(("exe_dir", f"executável em {suspicious_dir}"))
+                    # Com o caminho: "executável em /tmp" sozinho não deixava
+                    # separar um build (node/esbuild em node_modules) de um
+                    # binário renomeado (rodada 2026-11-30).
+                    reasons.append(("exe_dir", f"executável em {suspicious_dir} ({exe})"))
             except (psutil.AccessDenied, psutil.NoSuchProcess, FileNotFoundError):
                 exe = None
 
@@ -379,6 +392,26 @@ class ProcWatcher:
             if kinds <= previous:
                 return None
 
+            # Agregação por executável: um build roda dezenas de `node` do
+            # mesmo /tmp/x/node, cada PID virava 1 WARNING (65 em 29/11 na
+            # VPS). Mesmo arquivo (dev, inode, mtime) com os mesmos tipos de
+            # motivo dentro da janela = mesmo incidente; o próximo alerta
+            # depois da janela leva a contagem. Minerador/memfd/sem nome
+            # nunca são juntados.
+            aggregated = 0
+            exe_key = self._exe_identity(pid, exe) if not (kinds & _NEVER_AGGREGATE) else None
+            if exe_key is not None:
+                now = time.monotonic()
+                seen = self._exe_alerted.get(exe_key)
+                if seen and now - seen[1] < _EXE_AGGREGATE_WINDOW and kinds <= seen[0]:
+                    seen[2] += 1
+                    return None
+                if seen and kinds <= seen[0]:
+                    aggregated = seen[2]
+                self._exe_alerted[exe_key] = [kinds | (seen[0] if seen else frozenset()), now, 0]
+                if len(self._exe_alerted) > _EXE_AGGREGATE_MAX:
+                    self._exe_alerted.pop(next(iter(self._exe_alerted)))
+
             # Coleta metadados completos para o evento
             try:
                 cmdline  = proc.cmdline()
@@ -402,6 +435,8 @@ class ProcWatcher:
                 mem_pct  = mem_pct,
                 cpu_pct  = cpu_pct,
                 reason   = "; ".join(text for _, text in reasons),
+                reason_kinds = tuple(k for k, _ in reasons),
+                aggregated = aggregated,
             )
 
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
@@ -413,6 +448,19 @@ class ProcWatcher:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _exe_identity(pid: int, exe: Optional[str]) -> Optional[tuple]:
+        """Identidade do arquivo executável: stat de /proc/<pid>/exe (segue o
+        link mesmo com o arquivo apagado). Trocar o conteúdo muda o mtime ou
+        o inode e quebra a agregação."""
+        if not exe:
+            return None
+        try:
+            st = os.stat(f"/proc/{pid}/exe")
+        except OSError:
+            return None
+        return (exe, st.st_dev, st.st_ino, st.st_mtime_ns)
 
     def _build_proc_event(self, pid: int, kind: ProcEventKind) -> Optional[ProcessEvent]:
         """Constrói ProcessEvent com metadados para processo novo."""
