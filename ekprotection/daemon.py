@@ -48,6 +48,7 @@ from typing  import Any, Callable, Optional
 from ekprotection import __version__
 from ekprotection.config.manager import ConfigManager
 from ekprotection.core.engine    import EKEngine, EngineState
+from ekprotection.textsafe       import safe_obj
 
 logger = logging.getLogger(__name__)
 
@@ -59,16 +60,22 @@ _MAX_MSG_SIZE = 4 * 1024 * 1024
 # Protocolo IPC
 # ---------------------------------------------------------------------------
 
+def _line(message: dict) -> bytes:
+    # safe_obj: um único nome fora de UTF-8 derrubava a resposta inteira
+    # (scan completo incluído).
+    return (json.dumps(safe_obj(message), ensure_ascii=False) + "\n").encode()
+
+
 def _ok(data: Any) -> bytes:
-    return (json.dumps({"ok": True,  "data": data}, ensure_ascii=False) + "\n").encode()
+    return _line({"ok": True,  "data": data})
 
 
 def _err(msg: str) -> bytes:
-    return (json.dumps({"ok": False, "error": msg}, ensure_ascii=False) + "\n").encode()
+    return _line({"ok": False, "error": msg})
 
 
 def _stream(event: str, data: Any) -> bytes:
-    return (json.dumps({"ok": True, "event": event, "data": data}, ensure_ascii=False) + "\n").encode()
+    return _line({"ok": True, "event": event, "data": data})
 
 
 # Comandos de scan longo: streaming de progresso, múltiplas linhas JSON por
@@ -541,7 +548,8 @@ def _setup_logging(level: str, log_dir: str) -> None:
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         handlers.append(logging.handlers.RotatingFileHandler(
-            str(log_path), maxBytes=10*1024*1024, backupCount=3
+            str(log_path), maxBytes=10*1024*1024, backupCount=3,
+            encoding="utf-8", errors="backslashreplace",
         ))
     except OSError:
         pass

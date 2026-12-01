@@ -173,7 +173,13 @@ class QuarantineManager:
                 process_name   = process_name,
                 comment        = comment,
             )
-            saved = self._store.add(entry)
+            try:
+                saved = self._store.add(entry)
+            except Exception:
+                # Sem registro, a cópia cifrada não aparece em lugar nenhum e
+                # cada nova tentativa deixava mais uma no vault.
+                self._vault.delete_file(quarantine_id)
+                raise
 
             # 3. Remove original SOMENTE após confirmar que o vault gravou,
             # e só se o nome ainda aponta pro inode cifrado

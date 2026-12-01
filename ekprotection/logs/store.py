@@ -26,9 +26,12 @@ import logging
 import os
 import sqlite3
 import threading
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterator, Optional
+
+from ekprotection.textsafe import safe_obj, safe_text
 
 from .models import EventType, LogEntry, LogLevel, QueryFilter
 
@@ -68,6 +71,30 @@ CREATE TABLE IF NOT EXISTS schema_version (
 );
 INSERT OR IGNORE INTO schema_version (version) VALUES (1);
 """
+
+
+def sanitize_entry(entry: LogEntry) -> LogEntry:
+    """
+    Cópia do entry que o SQLite e o JSONL aceitam (ver ``textsafe``). Se o
+    caminho tinha byte fora de UTF-8, os bytes reais vão em
+    ``extra["file_path_hex"]``.
+    """
+    extra = safe_obj(entry.extra)
+    path = entry.file_path
+    if path is not None and safe_text(path) != path:
+        try:
+            extra = {**extra, "file_path_hex": os.fsencode(path).hex()}
+        except UnicodeEncodeError:   # surrogate que não veio de um byte
+            pass
+    return replace(
+        entry,
+        message   = safe_text(entry.message),
+        source    = safe_text(entry.source),
+        file_path = None if path is None else safe_text(path),
+        sha256    = None if entry.sha256 is None else safe_text(entry.sha256),
+        process   = None if entry.process is None else safe_text(entry.process),
+        extra     = extra,
+    )
 
 
 class LogStore:
@@ -138,6 +165,7 @@ class LogStore:
         Thread-safe.
         """
         assert self._conn is not None, "LogStore não está aberto."
+        entry = sanitize_entry(entry)
 
         with self._lock:
             cursor = self._conn.execute(

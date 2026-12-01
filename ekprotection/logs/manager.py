@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ekprotection.config.manager import ConfigManager
+from ekprotection.textsafe import safe_text
 from .models import EventType, LogEntry, LogLevel, QueryFilter
 from .store import LogStore
 
@@ -231,6 +232,7 @@ class LogManager:
             maxBytes    = max_mb * 1024 * 1024,
             backupCount = rotate_n,
             encoding    = "utf-8",
+            errors      = "backslashreplace",
         )
         file_handler.setFormatter(logging.Formatter(
             "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -313,7 +315,7 @@ class LogManager:
         # Espelha no logging padrão do Python sempre
         py_level = entry.level.numeric
         logging.getLogger(entry.source).log(
-            py_level, entry.message, extra={_PERSISTED_ATTR: True},
+            py_level, safe_text(entry.message), extra={_PERSISTED_ATTR: True},
         )
 
         # Persiste no SQLite apenas se store estiver aberto e nível suficiente
