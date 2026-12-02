@@ -68,7 +68,20 @@ def _build_engine(config_path: str | None = None) -> tuple[ConfigManager, ScanEn
     except Exception:
         pass
 
-    engine = ScanEngine(cfg, sig_db=sig_db, exc_manager=exc)
+    # Sem daemon (socket fora do ar ou de outro usuário) o scan direto tem
+    # que dar o mesmo veredito que o daemon: sem o HeuristicEngine só sobrava
+    # assinatura por hash, e um reverse shell ou dropper `curl | sh` saía
+    # LIMPO com código 0 (ERP #25, 2026-12-02). Mesma montagem do
+    # `core/engine.py::_init_heuristics`; `heuristics.enabled: false` e
+    # `disabled_rules` continuam valendo dentro do próprio HeuristicEngine.
+    heur = None
+    try:
+        from ekprotection.heuristics.engine import HeuristicEngine
+        heur = HeuristicEngine(cfg, exc)
+    except Exception as e:
+        print_warning(f"Heurística indisponível, scan só por assinatura: {e}")
+
+    engine = ScanEngine(cfg, sig_db=sig_db, exc_manager=exc, heuristic_engine=heur)
     return cfg, engine, sig_db
 
 
@@ -183,7 +196,7 @@ def cmd_scan_file(
             if resp.get("ok"):
                 result = _result_from_ipc_dict(resp["data"])
                 _render_scan_file_result(result, json_output)
-                if result.is_critical:
+                if result.is_critical and not json_output:
                     console.print()
                     print_warning("Ameaça crítica detectada! Considere quarentenar:")
                     console.print(f"  [cyan]ekp quarantine list[/cyan]")
@@ -202,7 +215,9 @@ def cmd_scan_file(
 
     _render_scan_file_result(result, json_output)
 
-    if result.is_critical:
+    # Com --json o stdout é só o JSON: o aviso depois quebrava o parse
+    # justamente quando o veredito é crítico (achado em 2026-12-02).
+    if result.is_critical and not json_output:
         console.print()
         print_warning("Ameaça crítica detectada! Considere quarentenar:")
         console.print(f"  [cyan]ekp quarantine list[/cyan]")
