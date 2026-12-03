@@ -391,13 +391,32 @@ _RE_PACKED_UPX   = re.compile(rb'UPX!|This file is packed')
 # negativo, testado ao vivo, passava batido); mesma lógica de `.pub`
 # evita disparar na chave pública do host (`ssh_host_rsa_key.pub`),
 # arquivo rotineiramente lido/distribuído (fingerprint, known_hosts).
+#
+# Rodada 2026-12-02 23h (rotina #25): ladrões de carteira simulados no lab
+# (texto, nunca executado) liam o diretório de carteiras do Electrum, Exodus,
+# Solana (`id.json`), Monero e da extensão MetaMask, e NENHUM desses caminhos
+# estava na lista — 4 de 9 amostras não geravam alerta nenhum. Entram só
+# caminhos de carteira (não palavras soltas), para não multiplicar H009.
 _RE_FNAME_TAIL   = re.compile(rb'[\w.-]*')
-_RE_SECRET_PATHS = re.compile(
+_WALLET_PATHS = (
+    rb'\.electrum/|electrum/wallets|exodus\.wallet|\.config/Exodus/|'
+    rb'\.config/solana/|solana/id\.json|Monero/wallets|\.bitmonero/|'
+    rb'\.bitcoin/wallets|Local Extension Settings/|'
+    rb'nkbihfbeogaeaoehlefnkodbefgpgknn'          # MetaMask (Chrome Web Store)
+)
+_STRONG_SECRETS = (
     rb'quarantine\.key|auth\.hash|wallet\.dat|id_rsa|id_ed25519|\.ssh/id_|'
-    rb'/etc/ssh/ssh_host_\w+_key|'
-    rb'UTC--|keystore|seed\s*phrase|mnemonic|private[_ ]?key',
+    rb'/etc/ssh/ssh_host_\w+_key|UTC--|' + _WALLET_PATHS
+)
+_RE_SECRET_PATHS = re.compile(
+    _STRONG_SECRETS + rb'|keystore|seed\s*phrase|mnemonic|private[_ ]?key',
     re.I,
 )
+# Segredo "forte" = caminho de arquivo concreto (não palavra solta como
+# "mnemonic"/"private_key", comum em código web3 legítimo). Os canais de
+# exfiltração de linguagem (requests.post, urlopen, bot do Telegram) só
+# contam com segredo forte — ver `_exfil_net_other`.
+_RE_STRONG_SECRET = re.compile(_STRONG_SECRETS, re.I)
 # Auditoria de performance, rodada 2026-10-06: `[^\n]*` irrestrito antes da
 # flag de upload é O(n) por tentativa de match — com "curl"/"wget" repetido
 # muitas vezes numa única linha sem "\n" (arquivo adversarial, sem exigir
@@ -451,6 +470,94 @@ def _exfil_net(buf: bytes) -> bool:
         if nl >= 0:
             last_nl = m.start() + nl
     return False
+
+
+# Rodada 2026-12-02 23h (rotina #25): `_exfil_net` só conhece upload por
+# curl/wget. No lab passaram sem H023: `tar … wallets | nc host 4444`,
+# `scp -r …/exodus.wallet x@host:`, `requests.post(…)` lendo `solana/id.json`
+# e `urlopen(webhook do Discord, data=wallet.dat)`. Mesma técnica O(n) de
+# tokens (nenhum quantificador ilimitado; [ \t] não engole \n, então só o
+# token \n fecha a linha). Devolve (shell, código):
+#   shell  = pipe/redirect para nc|ncat|netcat|socat, scp/rsync/sftp para
+#            user@host:, /dev/tcp|udp — vale com qualquer segredo de H023;
+#   código = requests/httpx.post|put|patch, urlopen/Request(… data=…),
+#            bot do Telegram, webhook do Discord — só com segredo forte
+#            (caminho concreto), porque código web3 legítimo cita
+#            "mnemonic"/"private_key" e faz POST o tempo todo.
+_RE_EXFIL_OTHER = re.compile(
+    rb'(\|[ \t]{0,8}(?:nc|ncat|netcat|socat)\b)'                     # 1
+    rb'|(\b(?:nc|ncat|netcat)[ \t])'                                  # 2
+    rb'|([ \t]<[ \t]{0,4}[^\s<])'                                     # 3
+    rb'|(\b(?:scp|rsync|sftp)[ \t])'                                  # 4
+    rb'|([\w.-]@[\w.-]{1,253}:)'                                      # 5
+    rb'|(/dev/(?:tcp|udp)/)'                                          # 6
+    rb'|(\b(?:requests|httpx)\.(?:post|put|patch)[ \t]*\()'           # 7
+    rb'|(\b(?:urlopen|Request)[ \t]*\()'                              # 8
+    rb'|(\bdata[ \t]*=)'                                              # 9
+    rb'|(api\.telegram\.org/bot|discord(?:app)?\.com/api/webhooks/)'  # 10
+    rb'|\n',
+)
+
+
+# Com scp/rsync como canal (rodada 2026-12-02 23h), dois idiomas de deploy
+# legítimos virariam CRÍTICO: copiar a chave PÚBLICA (`scp ~/.ssh/id_rsa.pub
+# u@h:`) e usar a chave como identidade (`rsync -e "ssh -i ~/.ssh/id_ed25519"
+# ./dist u@h:/srv`). Nos dois o segredo não sai do disco. O segredo de H023
+# passa a ignorar `.pub` (mesma regra de H009) e ocorrência logo depois de
+# `-i`/`IdentityFile` (olhar 64 bytes para trás na mesma linha, sem regex:
+# custo constante por ocorrência).
+def _after_identity_flag(buf: bytes, start: int) -> bool:
+    back = buf[max(0, start - 64):start]
+    back = back[back.rfind(b'\n') + 1:]
+    cut = max(back.rfind(c) for c in (b' ', b'\t', b'=', b'"', b"'"))
+    head = back[:cut + 1].rstrip(b' \t"\'=')
+    if head.lower().endswith(b'identityfile'):
+        return True
+    return head.endswith(b'-i') and (len(head) == 2 or head[-3:-2] in (b' ', b'\t', b'"', b"'"))
+
+
+def _exfil_secret(buf: bytes, rx: "re.Pattern[bytes]") -> "Optional[re.Match[bytes]]":
+    run_end, run_is_pub = -1, False
+    for m in rx.finditer(buf):
+        if m.end() >= run_end:
+            run_end = _RE_FNAME_TAIL.match(buf, m.end()).end()
+            run_is_pub = buf[max(m.end(), run_end - 4):run_end].lower() == b'.pub'
+        if run_is_pub and run_end - m.end() >= 4:
+            continue
+        if _after_identity_flag(buf, m.start()):
+            continue
+        return m
+    return None
+
+
+def _exfil_net_other(buf: bytes) -> tuple[bool, bool]:
+    shell = code = False
+    nc_line = rcp_line = py_line = -1
+    line = 0
+    for m in _RE_EXFIL_OTHER.finditer(buf):
+        g = m.lastindex
+        if g is None:                       # \n
+            line += 1
+            continue
+        if g in (1, 6):
+            shell = True
+        elif g == 2:
+            nc_line = line
+        elif g == 3:
+            shell = shell or nc_line == line
+        elif g == 4:
+            rcp_line = line
+        elif g == 5:
+            shell = shell or rcp_line == line
+        elif g in (7, 10):
+            code = True
+        elif g == 8:
+            py_line = line
+        elif g == 9:
+            code = code or py_line == line
+        if shell and code:
+            break
+    return shell, code
 
 
 def _r_high_entropy(ctx: HeuristicContext, rid: str) -> Optional[RuleMatch]:
@@ -1200,11 +1307,18 @@ def _r_secret_exfiltration(ctx: HeuristicContext, rid: str) -> Optional[RuleMatc
     por H019 (exige sleep+loop de beacon, não upload único)."""
     if not ctx.content_sample:
         return None
-    m = _RE_SECRET_PATHS.search(ctx.content_sample)
+    buf = ctx.content_sample
+    m = _exfil_secret(buf, _RE_SECRET_PATHS)
     if not m:
         return None
-    if not _exfil_net(ctx.content_sample):
-        return None
+    if not _exfil_net(buf):
+        shell, code = _exfil_net_other(buf)
+        if not shell:
+            if not code:
+                return None
+            m = _exfil_secret(buf, _RE_STRONG_SECRET)
+            if not m:
+                return None
     return RuleMatch(
         rid,
         f"leitura de segredo ({m.group().decode('utf-8', errors='replace')}) + upload de rede (exfiltração)",
