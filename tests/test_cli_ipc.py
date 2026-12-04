@@ -484,7 +484,28 @@ class TestDaemonFifo:
 class TestDaemonFloodCanary:
     """Flood de scripts num monitor.path (/tmp é padrão) atrasava o alerta da
     isca em 45-58s (4s de flood) e perdia dezenas de milhares de eventos sem
-    contar (`dropped` = 0). Medido com daemon real em 2026-11-16."""
+    contar (`dropped` = 0). Medido com daemon real em 2026-11-16.
+
+    Limite do atraso (ERP #732): era 3 s fixo e falhava sem defeito com a
+    máquina carregada (3,2 s na VPS com carga ~2, 01/12; até 2,3 s no lab
+    com a cota de CPU saturada, 04/12). Agora cobra ``8 s + 4 × base``, sendo
+    a base o atraso de uma isca sem flood medido antes (mesma máquina, mesmo
+    momento: cresce se a máquina estiver muito lenta), no máximo
+    ``_CANARY_MAX_S``. O teto fica bem abaixo do defeito (45-58 s), que
+    continua reprovado em qualquer carga."""
+
+    _CANARY_MIN_S = 8.0
+    _CANARY_MAX_S = 15.0
+
+    @classmethod
+    def _canary_limit(cls, base: float) -> float:
+        return min(cls._CANARY_MAX_S, cls._CANARY_MIN_S + 4.0 * max(0.0, base))
+
+    def test_canary_limit_scales_with_base_and_is_capped(self) -> None:
+        assert self._canary_limit(0.1) == pytest.approx(8.4)
+        assert self._canary_limit(1.0) == pytest.approx(12.0)
+        assert self._canary_limit(-1.0) == pytest.approx(8.0)
+        assert self._canary_limit(60.0) == self._CANARY_MAX_S < 45.0
 
     def test_flood_does_not_delay_canary_and_drops_are_counted(
         self, running_daemon: dict, tmp_path: Path
@@ -495,9 +516,13 @@ class TestDaemonFloodCanary:
         cfg_path = Path(env["EKP_CONFIG_PATH_FOR_TEST"])
         home = tmp_path / "home"; home.mkdir()
         bait = home / "wallet_backup.json"
-        bait.write_text("FAKE\n"); os.chmod(bait, 0o600)
+        # Isca só para a base: a mesma isca não alertaria de novo (cooldown 60 s).
+        base_bait = home / "seed_backup.txt"
+        for b in (bait, base_bait):
+            b.write_text("FAKE\n"); os.chmod(b, 0o600)
         cfg_path.write_text(cfg_path.read_text().replace(
-            "monitor:\n", f"monitor:\n  canary_paths:\n    - {bait}\n", 1))
+            "monitor:\n",
+            f"monitor:\n  canary_paths:\n    - {bait}\n    - {base_bait}\n", 1))
         os.chmod(cfg_path, 0o600)
         pid = int(Path(f"{env['EKP_DATA_DIR']}/run/daemon.pid").read_text().strip())
         os.kill(pid, signal.SIGHUP)
@@ -505,8 +530,20 @@ class TestDaemonFloodCanary:
         from ekprotection.daemon import IPCClient
         client = IPCClient(f"{env['EKP_DATA_DIR']}/run/daemon.sock", timeout=30.0)
         _wait_for(
-            lambda: client.send("status")["data"]["monitor"]["canary"]["canaries"]
-            == [str(bait)], "daemon não aplicou a isca nova")
+            lambda: sorted(client.send("status")["data"]["monitor"]["canary"]["canaries"])
+            == sorted([str(bait), str(base_bait)]), "daemon não aplicou as iscas novas")
+
+        def canary_ts(path: Path) -> float | None:
+            data = client.send("log_search", event="file.canary_accessed", limit=20)["data"]
+            for e in data.get("entries") or data.get("results") or []:
+                if os.path.realpath(e.get("file_path") or "") == os.path.realpath(path):
+                    return datetime.fromisoformat(e["timestamp"]).replace(
+                        tzinfo=timezone.utc).timestamp()
+            return None
+
+        base_bait.read_text(); base_opened = time.time()
+        base = _wait_for(lambda: canary_ts(base_bait), "alerta da isca de base não foi registrado") - base_opened
+        limit = self._canary_limit(base)
         watch = tmp_path / "watch"
         stop = time.monotonic() + 3.0
 
@@ -529,15 +566,14 @@ class TestDaemonFloodCanary:
         bait.read_text(); opened = time.time()
         th.join()
 
-        def canary_log() -> dict | None:
-            data = client.send("log_search", event="file.canary_accessed", limit=5)["data"]
-            return data if data["total"] else None
         # A espera é folgada; o atraso cobrado abaixo é o do registro no log.
-        res = _wait_for(canary_log, "alerta da isca não foi registrado")
-        assert res["total"] == 1
-        entries = res.get("entries") or res.get("results")
-        ts = datetime.fromisoformat(entries[0]["timestamp"]).replace(tzinfo=timezone.utc).timestamp()
-        assert ts - opened < 3.0, f"alerta da isca atrasou {ts - opened:.1f}s atrás do flood"
+        ts = _wait_for(lambda: canary_ts(bait), "alerta da isca não foi registrado", timeout=90.0)
+        total = client.send("log_search", event="file.canary_accessed", limit=5)["data"]["total"]
+        assert total == 2, f"esperava 1 alerta por isca, veio {total}"
+        print(f"\nisca: atraso {ts - opened:.2f}s, base {base:.2f}s, limite {limit:.1f}s")
+        assert ts - opened < limit, (
+            f"alerta da isca atrasou {ts - opened:.1f}s atrás do flood "
+            f"(limite {limit:.1f}s; base sem flood {base:.2f}s)")
         _wait_for(
             lambda: client.send("status")["data"]["monitor"]["counters"]["dropped"] > 0,
             "nenhum evento contado como descartado")
