@@ -916,12 +916,14 @@ class TestProcWatcherLoaderExec:
         evs = [self._check(pw, proc) for _ in range(3)]
         assert evs[0] is not None and evs[1:] == [None] * 2
 
-    def test_e2e_real_loader_exec_alerts(self, event_queue: asyncio.Queue) -> None:
-        import shutil, subprocess, tempfile, time
+    def test_e2e_real_loader_exec_alerts(
+        self, event_queue: asyncio.Queue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil, subprocess, time
         ld = "/lib64/ld-linux-x86-64.so.2"
         if not os.path.exists(ld):
             pytest.skip("sem loader x86_64")
-        d = tempfile.mkdtemp(dir="/tmp")
+        d = _fake_staging_dir(tmp_path, monkeypatch)
         payload = os.path.join(d, "ekp-test")
         shutil.copy("/bin/sleep", payload)
         os.chmod(payload, 0o644)
@@ -935,6 +937,24 @@ class TestProcWatcherLoaderExec:
             p.kill()
             p.wait()
             shutil.rmtree(d)
+
+
+def _fake_staging_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Pasta do teste tratada como "dir suspeito" pelo ProcWatcher.
+
+    Os testes e2e de processo rodavam um `sleep` real a partir de
+    `mkdtemp(dir="/tmp")`. Numa máquina com o daemon EK-Protection (a VPS),
+    o daemon de verdade também via esse processo e o arquivo em /tmp: 3
+    alertas "alto" na rotina de 04/12 (ERP #732). Aqui o arquivo fica no
+    `tmp_path` (fora de /tmp, ver conftest.py) e só o ProcWatcher do teste
+    passa a considerar essa pasta suspeita.
+    """
+    from ekprotection.monitor import proc_watcher
+    d = tmp_path / "staging"
+    d.mkdir()
+    monkeypatch.setattr(proc_watcher, "_SUSPICIOUS_EXEC_DIRS",
+                        set(proc_watcher._SUSPICIOUS_EXEC_DIRS) | {str(d)})
+    return str(d)
 
 
 _LIBZ = "/usr/lib/x86_64-linux-gnu/libz.so.1"
@@ -1056,11 +1076,13 @@ class TestProcWatcherMappedLib:
         assert 7777 not in pw._maps_cache
 
     @pytest.mark.real_maps
-    def test_e2e_real_ld_preload_alerts(self, event_queue: asyncio.Queue) -> None:
+    def test_e2e_real_ld_preload_alerts(
+        self, event_queue: asyncio.Queue, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         import shutil, subprocess
         if not os.path.exists(_LIBZ):
             pytest.skip("sem libz x86_64")
-        d = tempfile.mkdtemp(dir="/tmp")
+        d = _fake_staging_dir(tmp_path, monkeypatch)
         lib = os.path.join(d, "libekp-test.so")
         shutil.copy(_LIBZ, lib)   # .so inofensiva, só pra ficar mapeada
         p = subprocess.Popen(["/bin/sleep", "30"], env={**os.environ, "LD_PRELOAD": lib})
