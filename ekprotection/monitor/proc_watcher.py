@@ -16,6 +16,7 @@ Detecta:
       * Processos com UID 0 inesperados
       * Processos com muitas conexões de rede abertas
       * Shells invocadas por processos não-interativos
+      * Processo comum disfarçado de thread do kernel (`[kworker/u8:2]`)
       * Minerador na cmdline (pool stratum, carteira, --donate-level...)
 
 Design:
@@ -106,13 +107,40 @@ _DOTNET_RUNTIME_LIB = "/libcoreclr.so"
 # Sinais distintos de minerador na cmdline pra alertar (ver cmdline_miner_signals)
 _MINER_MIN_SIGNALS = 2
 
+# Rodada 2026-12-04: minerador/backdoor se esconde com nome de thread do
+# kernel (comm via prctl ou argv[0] `[kworker/u8:2]`). Só o kernel marca
+# PF_KTHREAD em /proc/<pid>/stat, e thread do kernel nunca tem executável.
+# Nomes exigem a forma completa: `[celeryd: w1@host]` e programas chamados
+# `migration`/`watchdog` são legítimos.
+_PF_KTHREAD = 0x00200000
+_KTHREAD_NAME_RE = re.compile(
+    r"(?:kworker/(?:u|R-)?[\w:+.-]+|(?:ksoftirqd|migration|cpuhp|idle_inject|watchdog)/\d+"
+    r"|rcu_(?:sched|preempt|bh|gp|par_gp)|irq/\d+-.*|jbd2/.+|scsi_eh_\d+"
+    r"|(?:kswapd|kcompactd)\d+|kthreadd|kworker|kdevtmpfs|kauditd|khugepaged"
+    r"|khungtaskd|kblockd|kintegrityd|kthrotld|oom_reaper)"
+)
+
+
+def _looks_like_kthread(name: str, argv0: str) -> Optional[str]:
+    """Nome de thread do kernel usado pelo processo (comm ou argv[0] entre
+    colchetes), ou None. argv[0] pode trazer a "cmdline" toda (setproctitle)."""
+    if name and _KTHREAD_NAME_RE.fullmatch(name):
+        return name
+    argv0 = argv0.strip()
+    if 2 < len(argv0) <= 64 and argv0[0] == "[" and argv0[-1] == "]":
+        inner = argv0[1:-1]
+        if _KTHREAD_NAME_RE.fullmatch(inner):
+            return argv0
+    return None
+
+
 # Limites para alertas
 # Agregação de alertas por executável (rodada 2026-11-30).
 _EXE_AGGREGATE_WINDOW = 600.0   # s
 _EXE_AGGREGATE_MAX    = 1024    # executáveis lembrados (FIFO)
-_NEVER_AGGREGATE      = frozenset({"miner", "memfd", "no_name"})
+_NEVER_AGGREGATE      = frozenset({"miner", "memfd", "no_name", "kthread"})
 # Motivos fortes o bastante pra CRITICAL (a ponte do Council manda na hora).
-CRITICAL_REASON_KINDS = frozenset({"miner", "memfd"})
+CRITICAL_REASON_KINDS = frozenset({"miner", "memfd", "kthread"})
 
 _CPU_ALERT_PCT    = 80.0   # % de CPU sustentado por 2 ciclos consecutivos
 _NET_CONN_ALERT   = 50     # número de conexões abertas
@@ -222,6 +250,8 @@ class ProcWatcher:
         self._alerted: dict[int, frozenset[str]] = {}
         # pid → (create_time, tick da última leitura de maps, achado)
         self._maps_cache: dict[int, tuple[float, int, Optional[str]]] = {}
+        # pid → (create_time, tick da última leitura, argv[0])
+        self._argv0_cache: dict[int, tuple[float, int, str]] = {}
         self._tick_no = 0
         # (exe, dev, inode, mtime_ns) → [tipos já alertados, instante, juntados]
         self._exe_alerted: dict[tuple, list] = {}
@@ -285,6 +315,7 @@ class ProcWatcher:
             self._cpu_high.pop(pid, None)
             self._alerted.pop(pid, None)
             self._maps_cache.pop(pid, None)
+            self._argv0_cache.pop(pid, None)
 
         # Verifica suspeitos nos processos em execução
         self._conn_counts = self._net_conn_counts()
@@ -328,6 +359,19 @@ class ProcWatcher:
             except (psutil.AccessDenied, psutil.NoSuchProcess, FileNotFoundError):
                 exe = None
 
+            # Thread do kernel de verdade: não tem exe, cmdline nem memória
+            # de usuário. `kworker/2:1+events` com CPU alta virava WARNING.
+            if not exe and self._is_kernel_thread(pid):
+                self._alerted.pop(pid, None)
+                return None
+
+            # Exige exe legível: logo após o fork de usermodehelper o comm
+            # ainda é `kworker/…`, sem exe e sem PF_KTHREAD.
+            if exe:
+                fake = _looks_like_kthread(name, self._argv0(proc, pid))
+                if fake and not self._is_kernel_thread(pid):
+                    reasons.append(("kthread", f"disfarçado de thread do kernel ({fake}; exe {exe})"))
+
             if exe and exe.startswith(_MEMFD_EXE_PREFIX):
                 reasons.append(("memfd", f"executável sem arquivo ({exe})"))
 
@@ -336,7 +380,7 @@ class ProcWatcher:
                 reasons.append(("loader", loader_reason))
 
             # Exe/loader/memfd já alertou: o mapeamento é o mesmo incidente.
-            mapped = None if reasons else self._mapped_from_suspicious(proc, pid, exe)
+            mapped = None if any(k != "kthread" for k, _ in reasons) else self._mapped_from_suspicious(proc, pid, exe)
             if mapped:
                 origin = "memfd" if mapped.startswith(_MEMFD_EXE_PREFIX) else _in_suspicious_dir(mapped)
                 reasons.append(("mapped", f"biblioteca executável mapeada de {origin} ({mapped})"))
@@ -531,6 +575,37 @@ class ProcWatcher:
         found = _suspicious_exec_mapping(self._read_maps(pid), exe)
         self._maps_cache[pid] = (ctime, self._tick_no, found)
         return found
+
+    def _argv0(self, proc: psutil.Process, pid: int) -> str:
+        """argv[0] com cache; relido a cada _MAPS_RESCAN_TICKS porque o
+        disfarce costuma ser escrito depois do exec."""
+        try:
+            ctime = proc.create_time()
+        except (psutil.AccessDenied, psutil.NoSuchProcess):
+            return ""
+        cached = self._argv0_cache.get(pid)
+        if (cached is not None and cached[0] == ctime
+                and self._tick_no - cached[1] < _MAPS_RESCAN_TICKS):
+            return cached[2]
+        cmdline = self._safe_cmdline(proc)
+        argv0 = cmdline[0] if cmdline else ""
+        # Aproveita a leitura para o minerador (1 leitura por processo novo).
+        miner = self._miner_cache.get(pid)
+        if miner is None or miner[0] != ctime:
+            self._miner_cache[pid] = (ctime, cmdline_miner_signals(cmdline))
+        self._argv0_cache[pid] = (ctime, self._tick_no, argv0)
+        return argv0
+
+    @staticmethod
+    def _is_kernel_thread(pid: int) -> bool:
+        """PF_KTHREAD em /proc/<pid>/stat. O comm pode ter espaço e `)`,
+        então os campos contam a partir do último `)`."""
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                fields = f.read().rpartition(b")")[2].split()
+            return bool(int(fields[6]) & _PF_KTHREAD)
+        except (OSError, IndexError, ValueError):
+            return False
 
     @staticmethod
     def _read_maps(pid: int) -> str:
