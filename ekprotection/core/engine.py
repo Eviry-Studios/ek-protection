@@ -77,6 +77,9 @@ class EKEngine:
         self._scan_inflight: dict[str, Any] = {}
         self._scan_tasks: set[asyncio.Task] = set()  # type: ignore[type-arg]
         self._scan_sem: asyncio.Semaphore | None = None
+        # Sinais do SO (ver _install_signal_handlers).
+        self._signal_loop: asyncio.AbstractEventLoop | None = None
+        self._prev_signal_handlers: dict[int, Any] = {}
 
     # ------------------------------------------------------------------
     # Ciclo de vida
@@ -90,14 +93,7 @@ class EKEngine:
         logger.info("EK-Protection Engine iniciando...")
 
         self._stop_event = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, self._handle_signal)
-        # SIGHUP é o que `systemctl reload` manda (ExecReload do
-        # deploy/ek-protection.service). Sem handler, a ação padrão do kernel
-        # mata o processo, sem log, e o systemd não reinicia: Restart=on-failure
-        # conta morte por SIGHUP como saída limpa (achado 2026-11-09).
-        loop.add_signal_handler(signal.SIGHUP, self._handle_reload_signal)
+        self._install_signal_handlers(asyncio.get_running_loop())
 
         await self._init_logs()        # Patch 3
         await self._init_auth()        # Patch 2
@@ -160,6 +156,7 @@ class EKEngine:
         if self._stop_event:
             self._stop_event.set()
 
+        self._restore_signal_handlers()
         self.state = EngineState.STOPPED
         logger.info("EK-Protection Engine encerrado.")
 
@@ -491,6 +488,67 @@ class EKEngine:
 
     def get_subsystem(self, name: str) -> Any:
         return self._subsystems.get(name)
+
+    # ------------------------------------------------------------------
+    # Sinais do sistema
+    # ------------------------------------------------------------------
+    #
+    # Antes (até 2026-12-04) usava loop.add_signal_handler. Ali o sinal só
+    # chega ao asyncio como 1 byte escrito no self-pipe do loop, o mesmo
+    # socketpair que recebe 1 byte por call_soon_threadsafe. O fs_watcher faz
+    # 1 call_soon_threadsafe por evento: sob enxurrada, com o loop atrasado, o
+    # pipe (poucas centenas de bytes) enche, a escrita do SIGTERM falha com
+    # "Exception ignored when trying to write to the signal wakeup fd ...
+    # BlockingIOError: [Errno 11]" e o asyncio NUNCA vê o sinal. Foi o que
+    # aconteceu no restart da VPS em 04/12: o daemon ignorou o SIGTERM e o
+    # systemd o matou com SIGKILL 30 s depois (sem drenar scans, sem fechar
+    # quarentena/logs). Também perderia `systemctl reload` (SIGHUP).
+    #
+    # Agora o sinal tem handler Python próprio. O CPython guarda "sinal
+    # chegou" numa flag que não depende do pipe e roda o handler na thread
+    # principal (a do loop); o handler só agenda o callback no loop.
+
+    def _install_signal_handlers(self, loop: asyncio.AbstractEventLoop) -> None:
+        # SIGHUP é o que `systemctl reload` manda (ExecReload do
+        # deploy/ek-protection.service). Sem handler, a ação padrão do kernel
+        # mata o processo, sem log, e o systemd não reinicia: Restart=on-failure
+        # conta morte por SIGHUP como saída limpa (achado 2026-11-09).
+        self._signal_loop = loop
+        self._prev_signal_handlers = {}
+        for sig, cb in ((signal.SIGINT, self._handle_signal),
+                        (signal.SIGTERM, self._handle_signal),
+                        (signal.SIGHUP, self._handle_reload_signal)):
+            prev = signal.signal(sig, functools.partial(self._on_os_signal, cb))
+            self._prev_signal_handlers[sig] = prev
+
+    def _on_os_signal(self, callback: Any, signum: int, frame: Any) -> None:
+        loop = self._signal_loop
+        if loop is not None and not loop.is_closed():
+            # Se o pipe estiver cheio, a escrita de "acordar" falha em
+            # silêncio, mas o callback já está na fila do loop, e um pipe
+            # cheio já acorda o select() por si só.
+            loop.call_soon_threadsafe(callback)
+            return
+        # Loop já fechado (motor fora do ar): devolve o sinal a quem
+        # tratava antes, para um SIGTERM não ser engolido.
+        prev = self._prev_signal_handlers.get(signum, signal.SIG_DFL)
+        signal.signal(signum, prev if prev is not None else signal.SIG_DFL)
+        if callable(prev):
+            prev(signum, frame)
+        elif prev != signal.SIG_IGN:
+            signal.raise_signal(signum)
+
+    def _restore_signal_handlers(self) -> None:
+        for sig, prev in self._prev_signal_handlers.items():
+            cur = signal.getsignal(sig)
+            # Só desfaz o que ainda é nosso.
+            if isinstance(cur, functools.partial) and cur.func == self._on_os_signal:
+                try:
+                    signal.signal(sig, prev if prev is not None else signal.SIG_DFL)
+                except (ValueError, OSError):
+                    pass
+        self._prev_signal_handlers = {}
+        self._signal_loop = None
 
     def _handle_signal(self) -> None:
         logger.info("Sinal de parada recebido.")

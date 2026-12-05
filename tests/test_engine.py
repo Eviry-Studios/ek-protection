@@ -1084,7 +1084,6 @@ class TestEngineReload:
         cp = tmp_path / "config.yaml"
         self._write(cp, [])
         eng = EKEngine(ConfigManager(cp).load())
-        loop = asyncio.get_running_loop()
         with patch.object(EKEngine, "_init_logs", AsyncMock()), \
              patch.object(EKEngine, "_init_auth", AsyncMock()), \
              patch.object(EKEngine, "_init_exceptions", AsyncMock()), \
@@ -1095,11 +1094,13 @@ class TestEngineReload:
              patch.object(EKEngine, "_init_updater", AsyncMock()):
             await eng.start()
         try:
-            assert signal.SIGHUP in loop._signal_handlers  # type: ignore[attr-defined]
+            # Handler Python próprio (não mais loop.add_signal_handler:
+            # ver tests/test_engine_signals.py, sinal perdido com pipe cheio).
+            h = signal.getsignal(signal.SIGHUP)
+            assert getattr(h, "args", None) == (eng._handle_reload_signal,)
         finally:
-            for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                loop.remove_signal_handler(s)
             await eng.stop()
+        assert signal.getsignal(signal.SIGHUP) is not h
 
 
 # ---------------------------------------------------------------------------
