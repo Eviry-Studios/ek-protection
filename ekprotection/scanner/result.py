@@ -42,6 +42,9 @@ class FileScanResult:
     scanned_at:    datetime        = field(default_factory=datetime.utcnow)
     scan_ms:       Optional[int]   = None     # tempo de scan em ms
     error_msg:     Optional[str]   = None     # preenchido se verdict=ERROR
+    # "nossa (manifesto vN)": conteúdo idêntico a um arquivo do manifesto
+    # assinado (#737). Só rótulo: não muda veredito, risco nem quarentena.
+    origin:        Optional[str]   = None
     # HeuristicResult da heurística avançada (fora do to_dict). O ScanEngine
     # loga ele depois de decidir se a detecção é repetição (2026-11-19).
     heuristic:     Any             = field(default=None, repr=False, compare=False)
@@ -70,6 +73,7 @@ class FileScanResult:
             "scanned_at":  self.scanned_at.isoformat(),
             "scan_ms":     self.scan_ms,
             "error_msg":   self.error_msg,
+            "origin":      self.origin,
         }
 
 

@@ -29,6 +29,7 @@ Heurísticas leves implementadas aqui (Patch 8 aprofunda):
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import os
 import stat as stat_mod
@@ -126,6 +127,7 @@ class ScanEngine:
         quar_manager: Any = None,   # QuarantineManager
         log_manager:  Any = None,   # LogManager
         heuristic_engine: Any = None,  # HeuristicEngine (Patch 8)
+        origin_store: Any = None,      # OriginStore (#737): rótulo "origem: nossa"
     ) -> None:
         self.config       = config
         self._sig_db      = sig_db
@@ -133,6 +135,7 @@ class ScanEngine:
         self._quar        = quar_manager
         self._log         = log_manager
         self._heuristics      = heuristic_engine
+        self._origin          = origin_store
         self._threads     = config.get("scanner.threads", 4)
         self._max_size    = config.get("scanner.max_file_size_mb", 512) * 1024 * 1024
         self._entropy_thr = config.get("heuristics.entropy_threshold", 7.2)
@@ -215,6 +218,10 @@ class ScanEngine:
                 scan_ms   = int((time.monotonic() - t_start) * 1000),
             )
 
+        # Origem (#737): conteúdo idêntico a um arquivo do manifesto assinado.
+        # SÓ rótulo: veredito, risco, quarentena e log seguem como estavam.
+        result = self._label_origin(result)
+
         # Auto-quarentena para ameaças críticas
         # allow_quarantine=False: pedido pelo socket por quem não é root. A
         # quarentena remove o arquivo como root, então ele só recebe o laudo.
@@ -233,13 +240,36 @@ class ScanEngine:
         else:
             if h is not None and self._heuristics:
                 try:
-                    self._heuristics.log_result(h)
+                    if result.origin:
+                        self._heuristics.log_result(h, origin=result.origin)
+                    else:
+                        self._heuristics.log_result(h)
                 except Exception:
                     pass
             if result.is_threat:
                 self._log_threat(result)
 
         return result
+
+    def _label_origin(self, result: FileScanResult) -> FileScanResult:
+        """Põe ``origin`` em detecção HEURÍSTICA cujo SHA-256 está no manifesto.
+
+        Nunca rotula assinatura conhecida nem blacklist (hash que o operador ou
+        o feed marcou como mau não vira "nosso" por constar no manifesto), e
+        nunca mexe em veredito/risco: rotular, nunca calar.
+        """
+        if self._origin is None or not result.is_threat or not result.sha256:
+            return result
+        if result.threat_type != "Heuristic":
+            return result
+        try:
+            match = self._origin.lookup(result.sha256)
+        except Exception as exc:   # falha do manifesto nunca derruba o scan
+            logger.warning("origem: falha ao consultar o manifesto: %s", exc)
+            return result
+        if match is None:
+            return result
+        return dataclasses.replace(result, origin=match.label)
 
     def _scan_file_inner(
         self, path: str, heuristic_rules: Optional[frozenset[str]] = None,
@@ -540,6 +570,8 @@ class ScanEngine:
                 f"— {result.threat_name or 'suspeito'} "
                 f"[risco: {result.risk_level or '?'}]"
             )
+            if result.origin:
+                msg += f" — origem: {result.origin}"
             self._log.get_source("scanner").event(
                 etype, msg, level=level,
                 file_path=result.path, sha256=result.sha256,

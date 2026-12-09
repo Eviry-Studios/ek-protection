@@ -70,6 +70,18 @@ DEFAULT_CONFIG: dict = {
         "threads": 4,                  # Threads para scan paralelo
     },
 
+    # -- Origem dos arquivos (#737) -------------------------------------------
+    # Manifesto assinado (Ed25519) com o SHA-256 dos arquivos do nosso código.
+    # Conteúdo idêntico -> o alerta sai rotulado "origem: nossa (manifesto vN)".
+    # SÓ rótulo: nada é calado e a quarentena não muda. Desligado enquanto
+    # manifest_path ou pubkey_path estiverem vazios. A chave PRIVADA nunca fica
+    # nesta máquina; aqui só a pública.
+    "origin": {
+        "manifest_path": "",
+        "pubkey_path": "",
+        "state_path": "/var/lib/ek-protection/origin-state.json",  # maior versão já aceita
+    },
+
     # -- Heurística -----------------------------------------------------------
     "heuristics": {
         "enabled": True,
