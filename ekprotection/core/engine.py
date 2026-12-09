@@ -238,6 +238,7 @@ class EKEngine:
         if data_dir:
             sig_raw = sig_raw.replace("/var/lib/ek-protection", data_dir)
 
+        origin_store = self._build_origin_store(data_dir)
         try:
             sig_db = SignatureDB(sig_raw)
             sig_db.open()
@@ -248,6 +249,7 @@ class EKEngine:
                 quar_manager      = self.quarantine,
                 log_manager       = self.logs,
                 heuristic_engine  = self.heuristics,
+                origin_store      = origin_store,
             )
             self.scanner = engine
             self.register("scanner", engine)
@@ -256,6 +258,31 @@ class EKEngine:
             self._wire_auto_scan()
         except Exception as exc:
             logger.error("Erro ao iniciar scanner: %s", exc)
+
+    def _build_origin_store(self, data_dir: str) -> Any:
+        """OriginStore (#737) ou None. Qualquer erro = sem rótulo, daemon sobe."""
+        manifest = self.config.get("origin.manifest_path", "") or ""
+        pubkey   = self.config.get("origin.pubkey_path", "") or ""
+        if not (manifest and pubkey):
+            return None
+        state = self.config.get("origin.state_path", "/var/lib/ek-protection/origin-state.json")
+        if data_dir:
+            state = state.replace("/var/lib/ek-protection", data_dir)
+        try:
+            from ekprotection.origin import OriginStore
+            from ekprotection.logs.models import EventType, LogLevel
+
+            def _warn(msg: str) -> None:
+                if self.logs:
+                    self.logs.get_source("scanner").event(
+                        EventType.SYSTEM_ERROR, msg, level=LogLevel.WARNING)
+
+            store = OriginStore(manifest, pubkey, state, on_warning=_warn)
+            store.active_version   # carrega agora: o aviso sai no start, não no 1º alerta
+            return store
+        except Exception as exc:
+            logger.error("Erro ao iniciar origin: %s", exc)
+            return None
 
     async def _init_quarantine(self) -> None:
         from ekprotection.quarantine.manager import QuarantineManager

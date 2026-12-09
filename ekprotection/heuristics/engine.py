@@ -199,10 +199,14 @@ class HeuristicEngine:
 
         return result
 
-    def log_result(self, result: HeuristicResult) -> None:
-        """Grava a detecção heurística (o que `analyze(log=True)` faz)."""
+    def log_result(self, result: HeuristicResult, origin: Optional[str] = None) -> None:
+        """Grava a detecção heurística (o que `analyze(log=True)` faz).
+
+        ``origin``: rótulo de origem (#737), só vai na mensagem; o nível e a
+        gravação não mudam.
+        """
         if result.is_suspicious:
-            self._log_result(result)
+            self._log_result(result, origin)
 
     def analyze_bytes(self, path: str, content: bytes) -> HeuristicResult:
         """
@@ -385,7 +389,7 @@ class HeuristicEngine:
     # Logging
     # ------------------------------------------------------------------
 
-    def _log_result(self, result: HeuristicResult) -> None:
+    def _log_result(self, result: HeuristicResult, origin: Optional[str] = None) -> None:
         if not self._log:
             return
         try:
@@ -395,6 +399,8 @@ class HeuristicEngine:
                 f"[HEURISTIC] {result.path} — score={result.score:.1f} "
                 f"risco={result.risk_level} regras=[{rules}]"
             )
+            if origin:
+                msg += f" — origem: {origin}"
             self._log.get_source("heuristics").event(
                 EventType.THREAT_DETECTED, msg,
                 level=level, file_path=result.path,
