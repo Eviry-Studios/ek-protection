@@ -560,6 +560,123 @@ def _exfil_net_other(buf: bytes) -> tuple[bool, bool]:
     return shell, code
 
 
+# Rodada 2026-12-09 (rotina #25): H023 só conhecia carteira e chave SSH. No lab,
+# 16 de 17 envios de credencial de SERVIDOR (`.env`, `.aws/credentials`,
+# `.pgpass`, token do gh, `/proc/*/environ`, chave TLS…) não geravam alerta
+# nenhum, e `curl -F f=@/etc/shadow` ficava em "alto" (H009). Esses nomes
+# aparecem em todo script legítimo (`source .env` e depois `curl -d`), então a
+# lista de carteira (segredo em qualquer ponto + upload em qualquer ponto) não
+# serve: aqui o PRÓPRIO arquivo precisa ser o que sai, na mesma linha.
+# `.env.example` & cia, `process.env` e `.env/bin/…` (venv) não casam.
+_RE_SERVER_CRED = re.compile(
+    rb'(?<!\w)\.env(?:\.(?:local|prod|production|staging|live))?(?![\w./-])'
+    rb'|\.aws/credentials|\.git-credentials|\.pgpass\b|\.netrc\b|\.npmrc\b'
+    rb'|\.config/gh/hosts\.yml|\.config/ek\b|\.config/rclone/rclone\.conf'
+    rb'|\.docker/config\.json|\.kube/config\b'
+    rb'|\.cloudflared/[\w.-]{0,80}\.(?:json|pem)'
+    rb'|/etc/letsencrypt/(?:live|archive)/[\w.*/-]{0,120}?privkey\d{0,3}\.pem'
+    rb'|/etc/g?shadow\b'
+    rb'|/proc/(?:\*|\d{1,10}|self|\$\{?\w{1,32}\}?)/environ\b',
+    re.I,
+)
+# Sem nenhum destes no arquivo não há por onde sair (atalho barato).
+_RE_CRED_SENDER = re.compile(
+    rb'\b(?:curl|wget|nc|ncat|netcat|socat|scp|rsync|sftp|requests|httpx|urlopen)\b'
+    rb'|/dev/(?:tcp|udp)/',
+)
+_CRED_WINDOW = 256  # bytes olhados antes/depois, na mesma linha: custo constante
+_RE_CRED_EXCLUDED  = re.compile(rb'(?:--exclude(?:-from)?|-x)[ \t=]{1,4}["\']?[^\s"\']*$')
+_RE_CRED_FILE_ARG  = re.compile(
+    rb'(?:(?:^|[ \t="\'])@["\']?'
+    rb'|(?:^|[ \t])(?:-[a-zA-Z]{0,6}T|--upload-file|--post-file|--body-file)[ \t=]{0,4}["\']?)'
+    rb'[^\s"\'@:=<>|;&]*$'
+)
+_RE_CRED_STDIN_ARG = re.compile(rb'(?:^|[ \t])<[ \t]{0,4}["\']?[^\s"\'<>|;&]*$')
+_RE_CRED_HTTP      = re.compile(rb'\b(?:curl|wget)\b')
+_RE_CRED_NETCAT    = re.compile(rb'\b(?:nc|ncat|netcat|socat)\b')
+# comando que despeja o conteúdo do arquivo (o início do trecho do pipeline)
+_RE_CRED_READER    = re.compile(
+    rb'^[ \t]*(?:sudo[ \t]+)?(?:/(?:usr/)?bin/)?'
+    rb'(?:(cat|tac|base64|base32|xxd|od|gzip|bzip2|xz|tar|zip|openssl|dd)'
+    rb'|grep|strings|head|tail|sed|awk|sort)[ \t]'
+)
+_RE_CRED_PIPE_OUT  = re.compile(
+    rb'\|[ \t]{0,8}(?:nc|ncat|netcat|socat)\b'
+    rb'|>[ \t]{0,4}/dev/(?:tcp|udp)/'
+    rb'|\|[ \t]{0,8}curl\b[^|;&\n]{0,200}?(?:@-|(?:-T|--upload-file)[ \t]{0,4}[-.](?![\w/]))'
+    rb'|\|[ \t]{0,8}wget\b[^|;&\n]{0,200}?--(?:post|body)-file[ \t=]-'
+)
+_RE_CRED_DATA_SUBST = re.compile(
+    rb'(?:-d|--data(?:-binary|-raw|-urlencode)?|-F|--form|--post-data)'
+    rb'[ \t=]{0,4}["\']?(?:[\w.-]{1,40}=)?(?:\$\(|`)$'
+)
+_RE_CRED_PY_SEND   = re.compile(rb'\b(?:requests|httpx)\.(?:post|put|patch)[ \t]*\(')
+_RE_CRED_PY_OPEN   = re.compile(rb'\bopen[ \t]*\([^()\n]{0,120}$')
+_RE_CRED_REMOTE    = re.compile(rb'[ \t]["\']?[\w.-]{1,64}@[\w.-]{1,253}:')
+_RE_CRED_COPY      = re.compile(rb'^[ \t]*(?:sudo[ \t]+)?(?:scp|rsync|sftp)[ \t]')
+
+
+# As regexes "termina em …" olham só o fim do trecho, e cada uma só roda se o
+# byte que ela exige estiver lá: um arquivo de 1 MiB só com ".env " repetido
+# custava 6 s com todas elas rodando em toda ocorrência.
+_CRED_ARG_SPAN = 96
+
+
+def _cred_is_sent(buf: bytes, m: "re.Match[bytes]") -> bool:
+    head = buf[max(0, m.start() - _CRED_WINDOW):m.start()]
+    head = head[head.rfind(b'\n') + 1:]
+    tail = buf[m.end():m.end() + _CRED_WINDOW].split(b'\n', 1)[0]
+    return _cred_leaves(head, m.group(), tail) and not (
+        b'-' in head and _RE_CRED_EXCLUDED.search(head[-_CRED_ARG_SPAN:]))
+
+
+def _cred_leaves(head: bytes, cred: bytes, tail: bytes) -> bool:
+    end = head[-_CRED_ARG_SPAN:]
+    http = b'curl' in head or b'wget' in head
+    # 1. arquivo como argumento de envio: curl -F f=@X, -T X, wget --post-file=X
+    if (http and (b'@' in end or b'-' in end)
+            and _RE_CRED_FILE_ARG.search(end) and _RE_CRED_HTTP.search(head)):
+        return True
+    # 2. nc host porta < X
+    if b'<' in end and _RE_CRED_STDIN_ARG.search(end) and _RE_CRED_NETCAT.search(head):
+        return True
+    # 3. requests.post(..., files={'f': open('X')})
+    if b'open' in end and _RE_CRED_PY_OPEN.search(end) and _RE_CRED_PY_SEND.search(head):
+        return True
+    cut = max(head.rfind(b';'), head.rfind(b'&'), head.rfind(b'|'),
+              head.rfind(b'('), head.rfind(b'`'))
+    segment = head[cut + 1:]
+    # 4. scp/rsync X user@host:  — `.env` fica de fora: copiar o .env para o
+    #    próprio servidor é deploy comum.
+    if (b'@' in tail and not cred.lower().startswith(b'.env')
+            and _RE_CRED_COPY.match(segment) and _RE_CRED_REMOTE.search(tail)):
+        return True
+    reader = _RE_CRED_READER.match(segment)
+    if not reader:
+        return False
+    # 5. cat X | nc …  /  cat X | curl -d @-
+    if b'|' in tail or b'>' in tail:
+        pipeline = tail.split(b';', 1)[0].split(b'&&', 1)[0].split(b'||', 1)[0]
+        if _RE_CRED_PIPE_OUT.search(pipeline):
+            return True
+    # 6. curl -d "$(cat X)" — só leitor do arquivo inteiro: `$(grep TOKEN .env)`
+    #    é como script legítimo pega o próprio token para autenticar.
+    if not (http and reader.group(1)):
+        return False
+    before = head[:cut + 1]
+    return bool(_RE_CRED_DATA_SUBST.search(before[-_CRED_ARG_SPAN:])
+                and _RE_CRED_HTTP.search(before))
+
+
+def _exfil_server_cred(buf: bytes) -> "Optional[re.Match[bytes]]":
+    if not _RE_CRED_SENDER.search(buf):
+        return None
+    for m in _RE_SERVER_CRED.finditer(buf):
+        if _cred_is_sent(buf, m):
+            return m
+    return None
+
+
 def _r_high_entropy(ctx: HeuristicContext, rid: str) -> Optional[RuleMatch]:
     """Alta entropia em executável (> 7.2) → possible packed/cifrado."""
     if ctx.entropy is None or not (ctx.is_elf or ctx.is_executable):
@@ -1304,25 +1421,30 @@ def _r_secret_exfiltration(ctx: HeuristicContext, rid: str) -> Optional[RuleMatc
     """Leitura de segredo/chave (própria do EK-Protection ou de wallet)
     combinada com upload de rede (curl -d/-F/-T, wget --post-data) —
     padrão de exfiltração, não coberto por H009 (só /etc/shadow&cia) nem
-    por H019 (exige sleep+loop de beacon, não upload único)."""
+    por H019 (exige sleep+loop de beacon, não upload único). Credencial de
+    servidor (.env, .aws/credentials, .pgpass…) só conta quando o próprio
+    arquivo é o que sai — ver `_exfil_server_cred`."""
     if not ctx.content_sample:
         return None
     buf = ctx.content_sample
-    m = _exfil_secret(buf, _RE_SECRET_PATHS)
+    m = _exfil_wallet_secret(buf) or _exfil_server_cred(buf)
     if not m:
         return None
-    if not _exfil_net(buf):
-        shell, code = _exfil_net_other(buf)
-        if not shell:
-            if not code:
-                return None
-            m = _exfil_secret(buf, _RE_STRONG_SECRET)
-            if not m:
-                return None
     return RuleMatch(
         rid,
         f"leitura de segredo ({m.group().decode('utf-8', errors='replace')}) + upload de rede (exfiltração)",
     )
+
+
+def _exfil_wallet_secret(buf: bytes) -> "Optional[re.Match[bytes]]":
+    """Carteira/chave: segredo em qualquer ponto + canal de envio em qualquer ponto."""
+    m = _exfil_secret(buf, _RE_SECRET_PATHS)
+    if not m or _exfil_net(buf):
+        return m
+    shell, code = _exfil_net_other(buf)
+    if shell:
+        return m
+    return _exfil_secret(buf, _RE_STRONG_SECRET) if code else None
 
 
 _RE_PY_INTERP_NAME = re.compile(r"^python3?(\.\d+)?$")
@@ -1551,7 +1673,8 @@ ALL_RULES: list[HeuristicRule] = [
                   _match_fn=_r_no_extension_elf),
 
     HeuristicRule("H023", "Exfiltração de Segredo/Wallet",
-                  "Leitura de chave/segredo (própria ou de wallet) + upload de rede",
+                  "Leitura de chave/segredo (própria, de wallet ou de servidor: .env, "
+                  "credenciais, /etc/shadow) + upload de rede",
                   "crítico", 9, ("crypto", "exfiltration", "credential"),
                   _match_fn=_r_secret_exfiltration),
 
