@@ -13,6 +13,7 @@ Responsabilidades:
 from __future__ import annotations
 
 import asyncio
+import threading
 import logging
 import os
 from datetime import datetime, timedelta
@@ -46,6 +47,9 @@ class UpdateManager:
         self._running    = False
         self._last_check: Optional[datetime] = None
         self._fetcher:   Optional[SignatureFetcher] = None
+        # Loop automático (executor) e `ekp update` pelo IPC usam a mesma
+        # instância: um download/gravação de assinaturas por vez.
+        self._update_lock = threading.Lock()
 
         self._auto_update = config.get("signatures.auto_update",      True)
         self._interval_h  = config.get("signatures.update_interval_hours", 24)
@@ -116,7 +120,7 @@ class UpdateManager:
             return None
 
         try:
-            result = self._fetcher.update()
+            result = self._fetch()
             self._last_check = datetime.utcnow()
             self._audit(result)
             return result
@@ -137,6 +141,12 @@ class UpdateManager:
     # Interno
     # ------------------------------------------------------------------
 
+    def _fetch(self) -> FetchResult:
+        if not self._fetcher:
+            raise RuntimeError("fetcher não disponível (sem sig_db)")
+        with self._update_lock:
+            return self._fetcher.update()
+
     async def _check_and_update(self) -> None:
         """Verifica e atualiza se o intervalo passou."""
         now = datetime.utcnow()
@@ -148,7 +158,7 @@ class UpdateManager:
         logger.info("UpdateManager: verificando assinaturas...")
         try:
             loop   = asyncio.get_running_loop()
-            result = await loop.run_in_executor(None, self._fetcher.update)  # type: ignore[union-attr]
+            result = await loop.run_in_executor(None, self._fetch)
             self._last_check = now
             self._audit(result)
         except Exception as exc:

@@ -661,20 +661,20 @@ async def _daemon_loop(config: ConfigManager) -> None:
         await engine.start()
         await ipc.start()
 
-        # Registra updater como subsistema
-        from ekprotection.updater.manager import UpdateManager
-        sig_db  = engine.get_subsystem("sig_db")
-        updater = UpdateManager(config, sig_db=sig_db, log_manager=engine.logs)
-        updater.initialize()
-        engine.register("updater", updater)
+        # O updater é o do motor (_init_updater). Até 07/12 o daemon criava
+        # um 2º UpdateManager por cima no registro: o `ekp status` lia o 1º
+        # (sempre "nunca"/parado) e o engine.stop() parava o errado.
+        updater = engine.updater
 
         # Notifica systemd que estamos prontos
         _notify_systemd("READY=1\nSTATUS=EK-Protection ativo\n")
         logger.info("Daemon pronto. PID=%d, Socket=%s", os.getpid(), socket_path)
 
         # Loop de atualização automática como task
-        if config.get("signatures.auto_update", True):
-            asyncio.create_task(updater.run_loop(), name="ekp-updater")
+        # Como task do motor: o engine.stop() cancela e espera o loop antes
+        # de seguir (antes ficava solto até o fim do asyncio.run).
+        if updater and config.get("signatures.auto_update", True):
+            engine.add_task(updater.run_loop(), name="ekp-updater")
 
         # Aguarda sinal de parada
         await engine.wait()

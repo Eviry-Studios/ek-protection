@@ -18,7 +18,16 @@ from ekprotection.core.engine import EKEngine, EngineState
 
 @pytest.fixture
 def cfg(tmp_path: Path) -> ConfigManager:
-    manager = ConfigManager(tmp_path / "config.yaml")
+    # Sem config o motor usa os caminhos padrão (/home, /tmp, /usr/bin...):
+    # cada start() do teste vigiava a máquina inteira, era lento e qualquer
+    # arquivo escrito por outro processo em /home caía no scan_file
+    # monkeypatchado (falha intermitente vista em 07/12). Só uma pasta própria.
+    watch = tmp_path / "watch"
+    watch.mkdir()
+    cp = tmp_path / "config.yaml"
+    cp.write_text(f"monitor:\n  paths:\n    - {watch}\n")
+    os.chmod(cp, 0o600)
+    manager = ConfigManager(cp)
     manager.load()
     return manager
 
@@ -176,6 +185,7 @@ class TestAutoScanWiring:
     ) -> None:
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.auto_scan_new_executables", False)
 
         engine = EKEngine(manager)
@@ -225,6 +235,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.auto_scan_configs", False)
         engine = EKEngine(manager)
         await engine.start()
@@ -255,6 +266,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
         manager.set("quarantine.auto_quarantine_critical", True)
 
@@ -307,6 +319,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
 
         engine = EKEngine(manager)
@@ -349,6 +362,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
 
         engine = EKEngine(manager)
@@ -472,6 +486,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
 
         engine = EKEngine(manager)
@@ -521,6 +536,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
 
         engine = EKEngine(manager)
@@ -567,6 +583,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
         manager.set("quarantine.auto_quarantine_critical", True)
 
@@ -623,6 +640,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
         manager.set("quarantine.auto_quarantine_critical", True)
 
@@ -686,6 +704,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
         manager.set("quarantine.auto_quarantine_critical", True)
 
@@ -747,6 +766,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
         manager.set("quarantine.auto_quarantine_critical", True)
 
@@ -807,6 +827,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
         manager.set("quarantine.auto_quarantine_critical", True)
 
@@ -869,6 +890,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
         manager.set("quarantine.auto_quarantine_critical", True)
 
@@ -922,6 +944,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
         manager.set("quarantine.auto_quarantine_critical", True)
 
@@ -987,6 +1010,7 @@ class TestAutoScanWiring:
 
         manager = ConfigManager(tmp_path / "config.yaml")
         manager.load()
+        manager.set("monitor.paths", [str(tmp_path)])  # não a máquina toda (07/12)
         manager.set("monitor.paths", [str(watched)])
         manager.set("quarantine.auto_quarantine_critical", True)
 

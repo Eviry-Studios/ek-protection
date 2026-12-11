@@ -509,6 +509,12 @@ class EKEngine:
         except Exception:
             pass
 
+    def add_task(self, coro: Any, name: str) -> "asyncio.Task":  # type: ignore[type-arg]
+        """Task de longa duração do daemon, cancelada e aguardada no stop()."""
+        task = asyncio.create_task(coro, name=name)
+        self._tasks.append(task)
+        return task
+
     def register(self, name: str, subsystem: Any) -> None:
         self._subsystems[name] = subsystem
         logger.debug("Subsistema registrado: %s", name)
