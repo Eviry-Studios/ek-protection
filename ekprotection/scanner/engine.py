@@ -41,6 +41,7 @@ from typing             import Any, Callable, Iterator, Optional
 
 from ekprotection.config.manager    import ConfigManager
 from ekprotection.logs.models       import EventType, LogLevel
+from ekprotection.origin.system       import SystemScripts
 
 from .hasher     import sha256_file, is_elf, is_script, file_entropy
 from .result     import FileScanResult, ScanReport, ScanVerdict
@@ -128,6 +129,7 @@ class ScanEngine:
         log_manager:  Any = None,   # LogManager
         heuristic_engine: Any = None,  # HeuristicEngine (Patch 8)
         origin_store: Any = None,      # OriginStore (#737): rótulo "origem: nossa"
+        system_scripts: Optional[SystemScripts] = None,  # scripts de boot de pacote
     ) -> None:
         self.config       = config
         self._sig_db      = sig_db
@@ -136,6 +138,7 @@ class ScanEngine:
         self._log         = log_manager
         self._heuristics      = heuristic_engine
         self._origin          = origin_store
+        self._system          = system_scripts or SystemScripts()
         self._threads     = config.get("scanner.threads", 4)
         self._max_size    = config.get("scanner.max_file_size_mb", 512) * 1024 * 1024
         self._entropy_thr = config.get("heuristics.entropy_threshold", 7.2)
@@ -222,6 +225,10 @@ class ScanEngine:
         # SÓ rótulo: veredito, risco, quarentena e log seguem como estavam.
         result = self._label_origin(result)
 
+        # Script de boot de pacote, intacto: rebaixa para médio (sem
+        # quarentena), mas continua gravado.
+        result = self._downgrade_system_script(result)
+
         # Auto-quarentena para ameaças críticas
         # allow_quarantine=False: pedido pelo socket por quem não é root. A
         # quarentena remove o arquivo como root, então ele só recebe o laudo.
@@ -270,6 +277,29 @@ class ScanEngine:
         if match is None:
             return result
         return dataclasses.replace(result, origin=match.label)
+
+    def _downgrade_system_script(self, result: FileScanResult) -> FileScanResult:
+        """``rm -rf /dev`` do initramfs do próprio sistema não é wiper.
+
+        Só detecção heurística (assinatura e blacklist ficam como estão) e só
+        com o conteúdo idêntico ao original de um pacote, ver ``origin.system``.
+        Qualquer dúvida ou erro mantém o alerta original.
+        """
+        h = result.heuristic
+        if (result.threat_type != "Heuristic" or h is None or not result.sha256
+                or h.sample_sha256 != result.sha256):
+            return result
+        try:
+            label = self._system.label(result.path, result.sha256)
+        except Exception as exc:
+            logger.warning("origem: falha ao conferir script do sistema: %s", exc)
+            return result
+        if label is None:
+            return result
+        return dataclasses.replace(
+            result, verdict=ScanVerdict.SUSPICIOUS, risk_level="médio", origin=label,
+            heuristic=dataclasses.replace(h, risk_level="médio"),
+        )
 
     def _scan_file_inner(
         self, path: str, heuristic_rules: Optional[frozenset[str]] = None,

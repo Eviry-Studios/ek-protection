@@ -44,6 +44,8 @@ class FileScanResult:
     error_msg:     Optional[str]   = None     # preenchido se verdict=ERROR
     # "nossa (manifesto vN)": conteúdo idêntico a um arquivo do manifesto
     # assinado (#737). Só rótulo: não muda veredito, risco nem quarentena.
+    # "sistema (...)": script de boot de pacote, intacto (origin/system.py);
+    # aqui sim o risco cai para médio.
     origin:        Optional[str]   = None
     # HeuristicResult da heurística avançada (fora do to_dict). O ScanEngine
     # loga ele depois de decidir se a detecção é repetição (2026-11-19).
