@@ -28,6 +28,7 @@ Thresholds de score (configuráveis):
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import stat as stat_mod
@@ -77,6 +78,10 @@ class HeuristicResult:
     confidence:  float                  # 0–1 (proporção de regras avaliáveis que foram avaliadas)
     analysis_ms: int
     context_summary: dict               # resumo do contexto para logs/relatório
+    # SHA-256 dos bytes que as regras leram (só quando alguma disparou). O
+    # ScanEngine exige que bata com o hash do arquivo antes de rebaixar um
+    # alerta: trocar o conteúdo entre as duas leituras não libera nada.
+    sample_sha256: Optional[str] = None
 
     @property
     def is_suspicious(self) -> bool:
@@ -192,6 +197,8 @@ class HeuristicEngine:
             confidence      = confidence,
             analysis_ms     = int((time.monotonic() - t0) * 1000),
             context_summary = self._ctx_summary(ctx),
+            sample_sha256   = (hashlib.sha256(ctx.content_sample).hexdigest()
+                               if matches and ctx.content_sample is not None else None),
         )
 
         if log and result.is_suspicious:

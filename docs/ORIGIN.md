@@ -63,3 +63,17 @@ consulta. Reinício para trocar a configuração.
   estado de versão (estado ausente = primeira vez). O piso de versão protege
   contra troca acidental e contra quem não é root; contra root, o rótulo é só
   informativo, e por isso nunca silencia nem libera nada.
+
+## `origem: sistema`: scripts de boot de pacote
+
+Sem chave nem manifesto. O `update-initramfs` copia os scripts de
+`/usr/share/initramfs-tools/scripts` para `/var/tmp/mkinitramfs_XXXXXX` a cada
+kernel novo, e o `rm -rf /dev` do `init-bottom/udev` saía como crítico. A cópia
+(ou o original) cujo conteúdo é o que o pacote instalou é gravada como
+`médio`, com `origem: sistema (...)`, sem quarentena. Ao contrário do rótulo do
+manifesto, **este muda o risco**.
+
+Continua crítico: conteúdo diferente em 1 byte, outro caminho, original editado
+ou plantado (não bate com o `md5sums` do dpkg), arquivo que outro usuário possa
+escrever, symlink e scripts de `/etc/initramfs-tools`. Código:
+`ekprotection/origin/system.py`.
