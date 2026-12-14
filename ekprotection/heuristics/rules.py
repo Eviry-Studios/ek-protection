@@ -576,7 +576,11 @@ _RE_SERVER_CRED = re.compile(
     rb'|\.cloudflared/[\w.-]{0,80}\.(?:json|pem)'
     rb'|/etc/letsencrypt/(?:live|archive)/[\w.*/-]{0,120}?privkey\d{0,3}\.pem'
     rb'|/etc/g?shadow\b'
-    rb'|/proc/(?:\*|\d{1,10}|self|\$\{?\w{1,32}\}?)/environ\b',
+    rb'|/proc/(?:\*|\d{1,10}|self|\$\{?\w{1,32}\}?)/environ\b'
+    rb'|\.(?:bash|zsh)_history\b'
+    # a pasta inteira (`~/.ssh`, `.aws/*`), não um arquivo dentro dela
+    rb'|(?:(?<=[ \t"\'=/])\.(?:ssh|aws|gnupg)|(?<![\w.-])/etc/letsencrypt)'
+    rb'(?:/\*?)?(?![\w./*-])',
     re.I,
 )
 # Sem nenhum destes no arquivo não há por onde sair (atalho barato).
@@ -630,7 +634,7 @@ def _cred_is_sent(buf: bytes, m: "re.Match[bytes]") -> bool:
         b'-' in head and _RE_CRED_EXCLUDED.search(head[-_CRED_ARG_SPAN:]))
 
 
-def _cred_leaves(head: bytes, cred: bytes, tail: bytes) -> bool:
+def _cred_leaves(head: bytes, cred: bytes, tail: bytes, copy: bool = True) -> bool:
     end = head[-_CRED_ARG_SPAN:]
     http = b'curl' in head or b'wget' in head
     # 1. arquivo como argumento de envio: curl -F f=@X, -T X, wget --post-file=X
@@ -647,8 +651,10 @@ def _cred_leaves(head: bytes, cred: bytes, tail: bytes) -> bool:
               head.rfind(b'('), head.rfind(b'`'))
     segment = head[cut + 1:]
     # 4. scp/rsync X user@host:  — `.env` fica de fora: copiar o .env para o
-    #    próprio servidor é deploy comum.
-    if (b'@' in tail and not cred.lower().startswith(b'.env')
+    #    próprio servidor é deploy comum. O mesmo para /etc/letsencrypt inteiro
+    #    (backup/migração de certificados). `copy=False`: arquivo compactado.
+    if (copy and b'@' in tail and not cred.lower().startswith(b'.env')
+            and cred.lower().rstrip(b'/*') != b'/etc/letsencrypt'
             and _RE_CRED_COPY.match(segment) and _RE_CRED_REMOTE.search(tail)):
         return True
     reader = _RE_CRED_READER.match(segment)
@@ -668,11 +674,89 @@ def _cred_leaves(head: bytes, cred: bytes, tail: bytes) -> bool:
                 and _RE_CRED_HTTP.search(before))
 
 
+# Rodada 2026-12-14 (rotina #25): `tar czf /tmp/a.tgz ~/.ssh` numa linha e
+# `curl -F f=@/tmp/a.tgz` em outra não geravam alerta. O nome do pacote passa a
+# valer como a própria credencial, só para HTTP/netcat: compactar e mandar por
+# scp/rsync é o idioma do backup legítimo. Tetos de nomes e de ocorrências para
+# o custo não crescer com o arquivo.
+_RE_CRED_ARCHIVE = re.compile(
+    rb'^[ \t]*(?:sudo[ \t]+)?(?:/(?:usr/)?bin/)?'
+    rb'(?:tar[ \t]{1,4}(?:-[\w=.-]{1,40}[ \t]{1,4}){0,6}?'
+    rb'(?:-?[a-zA-Z]{0,12}f[ \t]{1,4}|--file[ \t=])'
+    rb'|zip[ \t]{1,4}(?:-\w{1,10}[ \t]{1,4}){0,6})'
+    rb'["\']?([^\s"\';|&<>]{2,128})'
+)
+# extrair (`tar xzf p.tgz -C ~/.ssh`) não empacota nada: só conta criação
+_RE_CRED_TAR_CREATE = re.compile(
+    rb'\btar[ \t]+(?:[a-zA-Z]*c[a-zA-Z]*[ \t]'
+    rb'|(?:[^\s;|&]+[ \t]+){0,6}?(?:-[a-zA-Z]*c[a-zA-Z]*|--create)(?![\w-]))'
+)
+_MAX_ARCHIVES      = 8
+_MAX_ARCHIVE_USES  = 16
+_RE_NAME_CONTINUES = re.compile(rb'[\w./-]')
+
+# `env | curl -d @-` / `printenv | nc`: manda todas as variáveis (chaves de API).
+# Depois de aspas ou `(` exige espaço antes do `|`: `grep -E "env|x"` não é comando.
+_ENV_CMD = rb'(?:sudo[ \t]{1,4})?(?:/(?:usr/)?bin/)?(?:printenv|env)'
+_RE_CRED_ENVDUMP = re.compile(
+    rb'(?:(?:^|[;&])[ \t]{0,16}' + _ENV_CMD + rb'[ \t]{0,4}'
+    rb'|["\'`(][ \t]{0,4}' + _ENV_CMD + rb'[ \t]{1,4})(?=\|(?!\|))',
+    re.M,
+)
+
+
+def _line_around(buf: bytes, start: int, end: int) -> tuple[bytes, bytes]:
+    head = buf[max(0, start - _CRED_WINDOW):start]
+    head = head[head.rfind(b'\n') + 1:]
+    return head, buf[end:end + _CRED_WINDOW].split(b'\n', 1)[0]
+
+
+def _archive_name(head: bytes, cred: bytes, tail: bytes) -> Optional[bytes]:
+    cut = max(head.rfind(b';'), head.rfind(b'&'), head.rfind(b'|'))
+    command = head[cut + 1:] + cred + tail
+    found = _RE_CRED_ARCHIVE.match(command)
+    if not found or (b'zip' not in command[:found.start(1)]
+                     and not _RE_CRED_TAR_CREATE.search(command)):
+        return None
+    return found.group(1)
+
+
+def _archive_is_sent(buf: bytes, name: bytes, pos: int) -> bool:
+    for _ in range(_MAX_ARCHIVE_USES):
+        pos = buf.find(name, pos)
+        if pos < 0:
+            return False
+        end = pos + len(name)
+        if not _RE_NAME_CONTINUES.match(buf, end):
+            head, tail = _line_around(buf, pos, end)
+            if _cred_leaves(head, name, tail, copy=False):
+                return True
+        pos = end
+    return False
+
+
 def _exfil_server_cred(buf: bytes) -> "Optional[re.Match[bytes]]":
     if not _RE_CRED_SENDER.search(buf):
         return None
+    archives: set[bytes] = set()
     for m in _RE_SERVER_CRED.finditer(buf):
         if _cred_is_sent(buf, m):
+            return m
+        if len(archives) >= _MAX_ARCHIVES:
+            continue
+        head, tail = _line_around(buf, m.start(), m.end())
+        if b'tar' not in head and b'zip' not in head:
+            continue
+        name = _archive_name(head, m.group(), tail)
+        if (name and name not in archives
+                and not _RE_CRED_EXCLUDED.search(head[-_CRED_ARG_SPAN:])):
+            archives.add(name)
+            if _archive_is_sent(buf, name, m.end()):
+                return m
+    for m in _RE_CRED_ENVDUMP.finditer(buf):
+        tail = buf[m.end():m.end() + _CRED_WINDOW].split(b'\n', 1)[0]
+        pipeline = tail.split(b';', 1)[0].split(b'&&', 1)[0].split(b'||', 1)[0]
+        if _RE_CRED_PIPE_OUT.search(pipeline):
             return m
     return None
 
