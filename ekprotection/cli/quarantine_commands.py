@@ -280,6 +280,11 @@ def cmd_restore(
         console.print()
         print_success(f"Arquivo restaurado: [ekp.path]{restored}[/ekp.path]")
         print_warning("Revise o arquivo antes de executá-lo.")
+        print_info(
+            "O alerta heurístico continua, mas o arquivo só é poupado neste caminho "
+            "e sem alterações. Para usar no lugar original, restaure com --dest "
+            "direto na pasta original."
+        )
     except (QuarantineError, PermissionError) as exc:
         print_error(str(exc))
         raise typer.Exit(1)
