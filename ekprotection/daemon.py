@@ -73,8 +73,8 @@ def _ok(data: Any) -> bytes:
     return _line({"ok": True,  "data": data})
 
 
-def _err(msg: str) -> bytes:
-    return _line({"ok": False, "error": msg})
+def _err(msg: str, **extra: Any) -> bytes:
+    return _line({"ok": False, "error": msg, **extra})
 
 
 def _stream(event: str, data: Any) -> bytes:
@@ -87,8 +87,16 @@ def _stream(event: str, data: Any) -> bytes:
 _STREAMING_COMMANDS = {"scan_quick", "scan_full", "scan_paths"}
 
 # Comandos que mudam o daemon. O grupo ek-protection abre o socket para
-# consultar e escanear; controlar o antivírus continua sendo de root.
-_PRIVILEGED_COMMANDS = {"stop", "reload", "update"}
+# consultar; controlar o antivírus continua sendo de root.
+_CONTROL_COMMANDS = {"stop", "reload", "update"}
+
+# Escanear lê, com as permissões do daemon (root), o caminho que o cliente
+# mandar: devolvia a quem está no grupo o nome e o SHA-256 de arquivo que ele
+# não pode ler (/root, chave ou .env de outro usuário). Sem root, o `ekp scan`
+# escaneia no próprio processo, com as permissões de quem chamou (ERP #25).
+_SCAN_COMMANDS = _STREAMING_COMMANDS | {"scan_file"}
+
+_PRIVILEGED_COMMANDS = _CONTROL_COMMANDS | _SCAN_COMMANDS
 
 
 def _peer_uid(writer: Any) -> Optional[int]:
@@ -196,10 +204,12 @@ class IPCServer:
 
             uid        = _peer_uid(writer)
             privileged = _is_privileged(uid)
-            if request.get("cmd", "") in _STREAMING_COMMANDS:
+            if request.get("cmd", "") in _STREAMING_COMMANDS and privileged:
                 await self._dispatch_stream(request, writer, privileged)
             else:
-                if request.get("cmd", "") in _PRIVILEGED_COMMANDS and not privileged:
+                # Scan recusado é o uso normal do `ekp scan` sem root (cai pro
+                # scan local): só tentativa de controle vira WARNING.
+                if request.get("cmd", "") in _CONTROL_COMMANDS and not privileged:
                     logger.warning(
                         "Comando '%s' recusado no socket: uid %s não é root.",
                         request.get("cmd"), uid,
@@ -234,7 +244,7 @@ class IPCServer:
         if cmd in _PRIVILEGED_COMMANDS and not privileged:
             hint = ("sudo systemctl stop ek-protection" if cmd == "stop"
                     else "o mesmo comando com sudo")
-            return _err(f"Comando '{cmd}' exige root. Use: {hint}.")
+            return _err(f"Comando '{cmd}' exige root. Use: {hint}.", needs_root=True)
 
         if cmd == "status":
             return _ok(self._engine.status())

@@ -5,6 +5,16 @@ Format: [Semantic Versioning](https://semver.org/)
 
 ---
 
+## [Unreleased] — Segurança (2026-12-19)
+
+- O daemon só escaneia a pedido do root. Antes, quem estava no grupo
+  `ek-protection` recebia nome e SHA-256 de arquivos que não podia ler.
+  Sem `sudo`, `ekp scan` roda com as permissões do próprio usuário (sem
+  assinaturas/blacklist quando o banco é ilegível; o aviso sai no stderr).
+- `sudo ekp scan file/paths` com caminho relativo dizia "arquivo não existe"
+  (código 0) ou varria a pasta do daemon.
+- Arquivo ou pasta sem permissão sai com código 2, sem traceback.
+
 ## [Unreleased] — Patch 11 (2026-09-04)
 
 > Not yet tagged as a package version bump — `__version__`/`pyproject.toml`
