@@ -33,7 +33,7 @@ import os
 import secrets
 import stat
 from pathlib import Path
-from typing  import Optional
+from typing  import Callable, Optional
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -348,12 +348,20 @@ class QuarantineVault:
         return QuarantineSource(dir_fd, name, st, absolute,
                                 hashlib.sha256(data).hexdigest(), dest)
 
-    def restore(self, quarantine_id: str, dest_path: str | Path) -> Path:
+    def restore(
+        self,
+        quarantine_id: str,
+        dest_path:     str | Path,
+        on_create:     Optional[Callable[[Path], None]] = None,
+    ) -> Path:
         """
         Decifra e restaura um arquivo do vault para dest_path.
 
         Não remove o arquivo do vault (use delete_file() separadamente).
         Retorna o Path do arquivo restaurado.
+
+        on_create recebe o caminho final com o arquivo ainda VAZIO, para quem
+        chama registrar a restauração antes de o monitor ver o conteúdo.
         """
         src  = self._vault_path(quarantine_id)
         dest = Path(dest_path)
@@ -383,19 +391,26 @@ class QuarantineVault:
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         dir_fd = _open_dest_dir(dest.parent)
+        parent = Path(os.path.normpath(os.path.abspath(dest.parent)))
         try:
-            name = self._create_restored(dir_fd, dest.name, data)
+            name = self._create_restored(
+                dir_fd, dest.name, data,
+                None if on_create is None else lambda n: on_create(parent / n),
+            )
         finally:
             os.close(dir_fd)
 
-        restored = Path(os.path.normpath(os.path.abspath(dest.parent))) / name
+        restored = parent / name
         if name != dest.name:
             logger.warning("Destino existia; restaurando para: %s", restored)
         logger.info("Arquivo restaurado: %s → %s", src, restored)
         return restored
 
     @staticmethod
-    def _create_restored(dir_fd: int, name: str, data: bytes) -> str:
+    def _create_restored(
+        dir_fd: int, name: str, data: bytes,
+        on_create: Optional[Callable[[str], None]] = None,
+    ) -> str:
         """
         Cria o arquivo restaurado dentro de dir_fd e devolve o nome usado.
 
@@ -416,10 +431,14 @@ class QuarantineVault:
                 raise VaultError(f"Não foi possível criar {candidate}: {exc}") from exc
             try:
                 os.fchmod(fd, 0o600)
+                if on_create is not None:
+                    on_create(candidate)
                 _write_all(fd, data)
-            except OSError as exc:
+            except BaseException as exc:
                 os.close(fd)
                 os.unlink(candidate, dir_fd=dir_fd)
+                if not isinstance(exc, OSError):
+                    raise
                 raise VaultError(f"Erro ao gravar {candidate}: {exc}") from exc
             os.close(fd)
             return candidate

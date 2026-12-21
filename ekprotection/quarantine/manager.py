@@ -41,6 +41,7 @@ from typing   import Any, Optional
 
 from ekprotection.config.manager import ConfigManager
 from ekprotection.logs.models    import EventType, LogLevel
+from ekprotection.textsafe       import safe_text
 
 from .models  import QuarantineEntry, QuarantineReason, QuarantineStatus
 from .store   import QuarantineStore
@@ -237,18 +238,25 @@ class QuarantineManager:
         # Determina destino
         dest_path = Path(dest_dir) / Path(entry.original_path).name
 
-        try:
-            actual_dest = self._vault.restore(quarantine_id, dest_path)
-        except VaultError as exc:
-            raise QuarantineError(f"Erro ao restaurar do vault: {exc}") from exc
+        # O status é gravado com o arquivo ainda vazio: depois de escrito o
+        # conteúdo, o monitor do daemon escaneia na hora e precisa já saber
+        # que foi o usuário quem restaurou (ver was_restored).
+        def _register(created: Path) -> None:
+            self._store.update_status(
+                quarantine_id,
+                QuarantineStatus.RESTORED,
+                restored_to=str(created),
+                restored_at=datetime.utcnow(),
+            )
 
-        # Atualiza status no banco
-        self._store.update_status(
-            quarantine_id,
-            QuarantineStatus.RESTORED,
-            restored_to=str(actual_dest),
-            restored_at=datetime.utcnow(),
-        )
+        try:
+            actual_dest = self._vault.restore(quarantine_id, dest_path, on_create=_register)
+        except BaseException as exc:
+            # Não restaurou: o item volta a ficar ativo (pode tentar de novo).
+            self._store.update_status(quarantine_id, QuarantineStatus.ACTIVE)
+            if isinstance(exc, VaultError):
+                raise QuarantineError(f"Erro ao restaurar do vault: {exc}") from exc
+            raise
 
         self._audit(
             EventType.QUARANTINE_RESTORE,
@@ -319,6 +327,20 @@ class QuarantineManager:
     def find_by_hash(self, sha256: str) -> list[QuarantineEntry]:
         assert self._store
         return self._store.find_by_sha256(sha256)
+
+    def was_restored(self, sha256: str, path: str) -> bool:
+        """
+        True se o usuário restaurou ESTE conteúdo para ESTE caminho.
+
+        Conteúdo alterado, cópia em outro lugar ou item que não está como
+        restaurado não contam.
+        """
+        assert self._store
+        wanted = safe_text(os.path.normpath(os.path.abspath(path)))
+        return any(
+            e.status == QuarantineStatus.RESTORED and e.restored_to == wanted
+            for e in self._store.find_by_sha256(sha256)
+        )
 
     def stats(self) -> dict:
         assert self._store

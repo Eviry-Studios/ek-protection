@@ -568,6 +568,12 @@ class ScanEngine:
         """Quarentena automática para ameaças críticas (modo crítico)."""
         if not self._quar or not result.sha256:
             return
+        if self._restored_by_user(result):
+            logger.warning(
+                "Quarentena não reaplicada: o usuário restaurou este arquivo "
+                "(o alerta continua): %s", result.path,
+            )
+            return
         try:
             from ekprotection.quarantine.models import QuarantineReason
             reason_kind = (QuarantineReason.HEURISTIC if result.threat_type == "Heuristic"
@@ -584,6 +590,22 @@ class ScanEngine:
             logger.warning("Auto-quarentena: %s [%s]", result.path, result.threat_name)
         except Exception as exc:
             logger.error("Falha na auto-quarentena de %s: %s", result.path, exc)
+
+    def _restored_by_user(self, result: FileScanResult) -> bool:
+        """
+        Falso positivo restaurado não volta para a quarentena (2026-12-15).
+
+        Só para detecção heurística: assinatura conhecida e blacklist seguem
+        quarentenando. Qualquer erro na consulta mantém a quarentena.
+        """
+        if result.threat_type != "Heuristic":
+            return False
+        try:
+            return self._quar.was_restored(
+                result.sha256, self._quarantine_path(result.path)) is True
+        except Exception as exc:
+            logger.warning("Falha ao consultar restaurações: %s", exc)
+            return False
 
     # ------------------------------------------------------------------
     # Logging
