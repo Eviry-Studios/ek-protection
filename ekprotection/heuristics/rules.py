@@ -761,6 +761,49 @@ def _exfil_server_cred(buf: bytes) -> "Optional[re.Match[bytes]]":
     return None
 
 
+# Rodada 2026-12-17 (rotina #25): dois envios que a lista "ainda passa" de 14/12
+# apontava. (1) Dump de banco (`pg_dumpall`, `pg_dump`, `mysqldump`) que sai
+# pela rede num pipe: leva senhas, hashes e dados de uma vez. (2) Credencial
+# temporária da nuvem lida nos metadados (`169.254.169.254`, GCP, Azure) e
+# enviada para fora. Só vale a MESMA linha, com o comando no início do trecho
+# (depois de `;`, `&`, `|`, `(`, `sudo`, `VAR=x`); dump para arquivo, S3 ou
+# `ssh` não casam. Ficam de fora: ler numa linha e enviar em outra.
+_RE_DUMP_SOURCE = re.compile(
+    rb'(?<![\w-])(?:pg_dump(?:all)?|mysqldump)(?![\w-])'
+    rb'|169\.254\.169\.254/latest/(?:meta-data/iam/security-credentials|api/token)'
+    rb'|169\.254\.169\.254/metadata/identity/oauth2/token'
+    rb'|metadata\.google\.internal/computeMetadata/v1/instance/service-accounts/[\w@.-]{1,64}/token',
+    re.I,
+)
+_RE_DUMP_HEAD = re.compile(
+    rb'^[ \t]*(?:sudo[ \t]+(?:-\w+[ \t]+(?:\w+[ \t]+)?)*)?(?:[A-Za-z_]\w*=\S*[ \t]+)*(?:/[\w./-]*/)?$'
+)
+_RE_META_HEAD = re.compile(
+    rb'^[ \t]*(?:sudo[ \t]+)?(?:/[\w./-]*/)?(?:curl|wget)\b[^|;&\n]{0,300}$', re.I
+)
+
+
+def _exfil_dump_pipe(buf: bytes) -> "Optional[re.Match[bytes]]":
+    if not _RE_CRED_SENDER.search(buf):
+        return None
+    for m in _RE_DUMP_SOURCE.finditer(buf):
+        head = buf[max(0, m.start() - _CRED_WINDOW):m.start()]
+        head = head[head.rfind(b'\n') + 1:]
+        cut = max(head.rfind(b';'), head.rfind(b'&'), head.rfind(b'|'),
+                  head.rfind(b'('), head.rfind(b'`'))
+        segment = head[cut + 1:]
+        is_dump = b'/' not in m.group()  # só os dumps não têm '/' no trecho
+        if not (_RE_DUMP_HEAD if is_dump else _RE_META_HEAD).match(segment):
+            continue
+        tail = buf[m.end():m.end() + 512].split(b'\n', 1)[0]
+        if b'|' not in tail and b'>' not in tail:
+            continue
+        pipeline = tail.split(b';', 1)[0].split(b'&&', 1)[0].split(b'||', 1)[0]
+        if _RE_CRED_PIPE_OUT.search(pipeline):
+            return m
+    return None
+
+
 def _r_high_entropy(ctx: HeuristicContext, rid: str) -> Optional[RuleMatch]:
     """Alta entropia em executável (> 7.2) → possible packed/cifrado."""
     if ctx.entropy is None or not (ctx.is_elf or ctx.is_executable):
@@ -1511,7 +1554,7 @@ def _r_secret_exfiltration(ctx: HeuristicContext, rid: str) -> Optional[RuleMatc
     if not ctx.content_sample:
         return None
     buf = ctx.content_sample
-    m = _exfil_wallet_secret(buf) or _exfil_server_cred(buf)
+    m = _exfil_wallet_secret(buf) or _exfil_server_cred(buf) or _exfil_dump_pipe(buf)
     if not m:
         return None
     return RuleMatch(
