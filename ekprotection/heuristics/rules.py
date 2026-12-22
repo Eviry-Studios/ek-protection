@@ -560,6 +560,32 @@ def _exfil_net_other(buf: bytes) -> tuple[bool, bool]:
     return shell, code
 
 
+# Rodada 2026-12-22 (rotina #25): senhas e cookies guardados pelo navegador não
+# estavam na lista (0 de 20 amostras de envio geravam alerta). No Linux o
+# `Login Data` do Chrome/Chromium/Brave/Edge é um SQLite cuja chave, sem
+# chaveiro do sistema, é fixa e pública: quem leva o arquivo lê as senhas. No
+# Firefox, `logins.json` + `key4.db` bastam quando não há senha mestra; os
+# cookies (`Cookies`, `cookies.sqlite`) sequestram sessão sem senha nem 2FA.
+# `Cookies`/`Web Data` só contam dentro da pasta de um navegador (o nome sozinho
+# é comum). `Login Data` aceita aspas depois (`"…/Login Data"`) e `Login\ Data`.
+_BROWSER_FILE = (
+    rb'(?:(?:google-chrome|chromium|BraveSoftware/Brave-Browser|microsoft-edge'
+    rb'|opera|vivaldi)(?:-(?:beta|unstable|dev))?'
+    rb'(?:/(?:Default|Profile[ \\]{1,2}\d{1,3}|Guest[ \\]{1,2}Profile'
+    rb'|System[ \\]{1,2}Profile))?/'
+    rb'(?:Login(?: |\\ )Data(?: For Account)?|Cookies|Web(?: |\\ )Data|Local(?: |\\ )State)'
+    rb'(?:-journal)?["\']?(?![\w.-])'
+    rb'|\.mozilla/(?:firefox/)?[\w. -]{1,64}/(?:logins\.json|key[34]\.db|cookies\.sqlite)(?![\w.-])'
+    rb'|(?<![\w.-])(?:logins\.json|key4\.db)(?![\w.-]))'
+)
+# a pasta de perfil inteira (`~/.mozilla`, `~/.config/google-chrome`)
+_BROWSER_DIR = (
+    rb'(?:(?<=[ \t"\'=/])\.(?:mozilla(?:/firefox)?'
+    rb'|config/(?:google-chrome|chromium|microsoft-edge|BraveSoftware(?:/Brave-Browser)?))'
+    rb'(?:/\*?)?(?![\w./*-]))'
+)
+
+
 # Rodada 2026-12-09 (rotina #25): H023 só conhecia carteira e chave SSH. No lab,
 # 16 de 17 envios de credencial de SERVIDOR (`.env`, `.aws/credentials`,
 # `.pgpass`, token do gh, `/proc/*/environ`, chave TLS…) não geravam alerta
@@ -580,7 +606,10 @@ _RE_SERVER_CRED = re.compile(
     rb'|\.(?:bash|zsh)_history\b'
     # a pasta inteira (`~/.ssh`, `.aws/*`), não um arquivo dentro dela
     rb'|(?:(?<=[ \t"\'=/])\.(?:ssh|aws|gnupg)|(?<![\w.-])/etc/letsencrypt)'
-    rb'(?:/\*?)?(?![\w./*-])',
+    rb'(?:/\*?)?(?![\w./*-])'
+    # Rodada 2026-12-22: senhas e cookies guardados pelo navegador (ver _BROWSER_*)
+    rb'|' + _BROWSER_FILE
+    + rb'|' + _BROWSER_DIR,
     re.I,
 )
 # Sem nenhum destes no arquivo não há por onde sair (atalho barato).
@@ -602,7 +631,7 @@ _RE_CRED_NETCAT    = re.compile(rb'\b(?:nc|ncat|netcat|socat)\b')
 _RE_CRED_READER    = re.compile(
     rb'^[ \t]*(?:sudo[ \t]+)?(?:/(?:usr/)?bin/)?'
     rb'(?:(cat|tac|base64|base32|xxd|od|gzip|bzip2|xz|tar|zip|openssl|dd)'
-    rb'|grep|strings|head|tail|sed|awk|sort)[ \t]'
+    rb'|grep|strings|head|tail|sed|awk|sort|sqlite3)[ \t]'
 )
 _RE_CRED_PIPE_OUT  = re.compile(
     rb'\|[ \t]{0,8}(?:nc|ncat|netcat|socat)\b'
@@ -617,6 +646,12 @@ _RE_CRED_DATA_SUBST = re.compile(
 _RE_CRED_PY_SEND   = re.compile(rb'\b(?:requests|httpx)\.(?:post|put|patch)[ \t]*\(')
 _RE_CRED_PY_OPEN   = re.compile(rb'\bopen[ \t]*\([^()\n]{0,120}$')
 _RE_CRED_REMOTE    = re.compile(rb'[ \t]["\']?[\w.-]{1,64}@[\w.-]{1,253}:')
+# pasta de perfil de navegador inteira (`~/.mozilla`, `~/.config/google-chrome`):
+# copiar para outro host por scp/rsync é backup/migração de perfil, como o
+# letsencrypt inteiro; só HTTP/netcat contam (os arquivos de senha contam sempre)
+_RE_BROWSER_DIR_ONLY = re.compile(
+    rb'\.(?:mozilla(?:/firefox)?|config/(?:google-chrome|chromium|microsoft-edge'
+    rb'|BraveSoftware(?:/Brave-Browser)?))(?:/\*?)?', re.I)
 _RE_CRED_COPY      = re.compile(rb'^[ \t]*(?:sudo[ \t]+)?(?:scp|rsync|sftp)[ \t]')
 
 
@@ -655,6 +690,7 @@ def _cred_leaves(head: bytes, cred: bytes, tail: bytes, copy: bool = True) -> bo
     #    (backup/migração de certificados). `copy=False`: arquivo compactado.
     if (copy and b'@' in tail and not cred.lower().startswith(b'.env')
             and cred.lower().rstrip(b'/*') != b'/etc/letsencrypt'
+            and not _RE_BROWSER_DIR_ONLY.fullmatch(cred)
             and _RE_CRED_COPY.match(segment) and _RE_CRED_REMOTE.search(tail)):
         return True
     reader = _RE_CRED_READER.match(segment)
