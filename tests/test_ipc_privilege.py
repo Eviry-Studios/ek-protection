@@ -142,8 +142,8 @@ class TestControlCommands:
         assert seen == [os.getuid()]
 
 
-class TestScanNeverQuarantinesForOthers:
-    """Quarentena remove arquivo como root: só a pedido de quem é root."""
+class TestPrivilegedScan:
+    """Recusa pra quem não é root: test_ipc_scan_needs_root.py."""
 
     async def _run(self, world: dict, cmd: str) -> dict:
         client = IPCClient(world["sock"])
@@ -157,38 +157,12 @@ class TestScanNeverQuarantinesForOthers:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("cmd", ["scan_file", "scan_paths"])
-    async def test_other_user_only_gets_the_report(
-        self, world: dict, server: IPCServer, monkeypatch: pytest.MonkeyPatch, cmd: str,
-    ) -> None:
-        _as_uid(monkeypatch, OTHER_UID)
-        result = await self._run(world, cmd)
-        assert result["risk_level"] == "crítico"
-        world["quar"].quarantine_file.assert_not_called()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("cmd", ["scan_file", "scan_paths"])
     async def test_privileged_scan_still_quarantines(
         self, world: dict, server: IPCServer, monkeypatch: pytest.MonkeyPatch, cmd: str,
     ) -> None:
         _as_uid(monkeypatch, 0)
         await self._run(world, cmd)
         world["quar"].quarantine_file.assert_called_once()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("cmd,method", [
-        ("scan_quick", "scan_quick"), ("scan_full", "scan_full"),
-    ])
-    async def test_quick_and_full_follow_the_same_rule(
-        self, world: dict, server: IPCServer, monkeypatch: pytest.MonkeyPatch,
-        cmd: str, method: str,
-    ) -> None:
-        cfg = world["engine"].get_subsystem("scanner").config
-        cfg.set("scanner.quick_scan_paths", [str(world["watch"])])
-        cfg.set("monitor.paths", [str(world["watch"])])
-        _as_uid(monkeypatch, OTHER_UID)
-        data = await _call(lambda: IPCClient(world["sock"]).send_stream(cmd))
-        assert data["scanned_files"] == 1
-        world["quar"].quarantine_file.assert_not_called()
 
 
 class TestCliStop:

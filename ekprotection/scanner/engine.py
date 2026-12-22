@@ -657,18 +657,24 @@ class ScanEngine:
         """Itera sobre arquivos regulares nos paths fornecidos."""
         for raw in paths:
             p = Path(raw)
-            if p.is_file():
+            # Sem permissão, is_file()/is_dir() levantam e derrubavam o scan
+            # inteiro (scan sem root, ERP #25).
+            try:
+                is_file, is_dir = p.is_file(), p.is_dir()
+            except OSError:
+                continue
+            if is_file:
                 yield str(p)
-            elif p.is_dir():
+            elif is_dir:
                 if recursive:
                     for child in p.rglob("*"):
-                        if child.is_file():
-                            try:
-                                # Verifica acesso antes de adicionar
+                        try:
+                            # Verifica acesso antes de adicionar
+                            if child.is_file():
                                 child.stat()
                                 yield str(child)
-                            except (OSError, PermissionError):
-                                pass
+                        except OSError:
+                            pass
                 else:
                     for child in p.iterdir():
                         if child.is_file():

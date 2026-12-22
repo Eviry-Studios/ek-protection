@@ -514,7 +514,7 @@ class TestIPCServerDispatch:
     @pytest.mark.asyncio
     async def test_dispatch_scan_file_missing_path(self) -> None:
         server = self._make_server()
-        resp   = await server._dispatch({"cmd": "scan_file"})  # no path
+        resp   = await server._dispatch({"cmd": "scan_file"}, privileged=True)  # no path
         parsed = json.loads(resp.decode().strip())
         assert parsed["ok"] is False
         assert "path" in parsed["error"]
@@ -528,7 +528,7 @@ class TestIPCServerDispatch:
         mock_scanner.scan_file.return_value = mock_result
         server._engine.get_subsystem.return_value = mock_scanner
 
-        resp   = await server._dispatch({"cmd": "scan_file", "path": "/tmp/x.sh"})
+        resp   = await server._dispatch({"cmd": "scan_file", "path": "/tmp/x.sh"}, privileged=True)
         parsed = json.loads(resp.decode().strip())
         assert parsed["ok"]               is True
         assert parsed["data"]["verdict"]  == "clean"
