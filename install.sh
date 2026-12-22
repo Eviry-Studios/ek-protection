@@ -128,9 +128,10 @@ fi
 # ---------------------------------------------------------------------------
 # Cria grupo 'ek-protection' e adiciona quem instalou
 # ---------------------------------------------------------------------------
-# Permite rodar `ekp status`, `ekp scan file`, etc. sem sudo.
-# Operações críticas (auth, quarentena, start/stop do serviço) continuam
-# exigindo root — isso só afeta a leitura via socket IPC.
+# Permite consultar o daemon (`ekp status`, `ekp logs`...) sem sudo.
+# O daemon só escaneia a pedido do root: sem sudo, `ekp scan` roda com as
+# permissões do próprio usuário. Operações críticas (auth, quarentena,
+# start/stop do serviço) continuam exigindo root.
 info "Configurando grupo de acesso..."
 if ! getent group ek-protection &>/dev/null; then
   groupadd ek-protection

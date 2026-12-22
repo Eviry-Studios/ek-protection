@@ -13,6 +13,8 @@ Comandos CLI para scan sob demanda.
 from __future__ import annotations
 
 import os
+import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing  import Optional
@@ -28,7 +30,9 @@ from ekprotection.scanner.engine   import ScanEngine
 from ekprotection.scanner.result   import FileScanResult, ScanVerdict, ScanReport
 from ekprotection.scanner.signatures import SignatureDB
 from ._ipc_or_direct import ipc_client
-from .display import console, print_success, print_error, print_warning, print_info
+from .display import (
+    console, err_console, print_success, print_error, print_warning, print_info,
+)
 
 scan_app = typer.Typer(help="Scanner de arquivos sob demanda")
 
@@ -47,7 +51,9 @@ _RISK_COLOR = {
 }
 
 
-def _build_engine(config_path: str | None = None) -> tuple[ConfigManager, ScanEngine, SignatureDB]:
+def _build_engine(
+    config_path: str | None = None,
+) -> tuple[ConfigManager, ScanEngine, Optional[SignatureDB]]:
     cfg = ConfigManager(config_path)
     cfg.load()
 
@@ -56,8 +62,21 @@ def _build_engine(config_path: str | None = None) -> tuple[ConfigManager, ScanEn
     if data_dir:
         sig_raw = sig_raw.replace("/var/lib/ek-protection", data_dir)
 
-    sig_db = SignatureDB(sig_raw)
-    sig_db.open()
+    # Sem root o banco costuma ser ilegível (/var/lib/ek-protection é 0750):
+    # segue só com a heurística e avisa (stderr, pra não sujar o --json).
+    # Só por falta de acesso: banco corrompido não pode passar calado.
+    sig_db: Optional[SignatureDB] = SignatureDB(sig_raw)
+    try:
+        sig_db.open()
+    except (OSError, sqlite3.Error) as e:
+        if os.access(sig_raw, os.R_OK | os.W_OK):
+            raise
+        sig_db = None
+        err_console.print(
+            f"[ekp.warn]⚠[/ekp.warn]  Sem acesso ao banco de assinaturas ({e}): "
+            "scan parcial, sem assinaturas/blacklist e só com o que o seu "
+            "usuário consegue ler. Para o scan completo use sudo."
+        )
 
     # Tenta carregar ExceptionManager
     exc = None
@@ -146,6 +165,25 @@ def _print_report(report: ScanReport, verbose: bool = False) -> None:
     ))
 
 
+def _absolute(path: str) -> str:
+    """O daemon tem outra pasta atual: caminho relativo virava "arquivo não
+    existe" com código 0, e `scan paths .` varria a pasta do daemon. Sem
+    normpath, que resolveria `..` errado depois de um symlink."""
+    return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+
+
+def _can_read(path: str) -> bool:
+    """False só quando falta permissão; inexistente segue o fluxo normal."""
+    try:
+        st = os.stat(path)
+    except PermissionError:
+        return False
+    except OSError:
+        return True
+    need = os.R_OK | os.X_OK if stat.S_ISDIR(st.st_mode) else os.R_OK
+    return os.access(path, need, effective_ids=os.access in os.supports_effective_ids)
+
+
 # ---------------------------------------------------------------------------
 # ekp scan file
 # ---------------------------------------------------------------------------
@@ -180,6 +218,9 @@ def cmd_scan_file(
 ) -> None:
     """Escaneia um arquivo específico e exibe relatório detalhado."""
     p = Path(path)
+    if not _can_read(path):
+        print_error(f"Sem permissão para ler {path} (use sudo).")
+        raise typer.Exit(2)
     if not p.exists():
         print_error(f"Arquivo não encontrado: {path}")
         raise typer.Exit(1)
@@ -192,7 +233,7 @@ def cmd_scan_file(
     client = ipc_client(cfg)
     if client is not None:
         try:
-            resp = client.send("scan_file", path=str(p))
+            resp = client.send("scan_file", path=_absolute(path))
             if resp.get("ok"):
                 result = _result_from_ipc_dict(resp["data"])
                 _render_scan_file_result(result, json_output)
@@ -200,9 +241,13 @@ def cmd_scan_file(
                     console.print()
                     print_warning("Ameaça crítica detectada! Considere quarentenar:")
                     console.print(f"  [cyan]ekp quarantine list[/cyan]")
+                if result.verdict == ScanVerdict.ERROR:
+                    raise typer.Exit(2)
                 raise typer.Exit(1 if result.is_threat else 0)
-            print_error(resp.get("error", "Erro desconhecido no daemon."))
-            raise typer.Exit(1)
+            # O daemon só escaneia para o root: sem root, scan aqui mesmo.
+            if not resp.get("needs_root"):
+                print_error(resp.get("error", "Erro desconhecido no daemon."))
+                raise typer.Exit(1)
         except ConnectionError:
             pass  # cai pro acesso direto abaixo
 
@@ -211,7 +256,8 @@ def cmd_scan_file(
     with console.status(f"[dim]Escaneando {p.name}...[/dim]"):
         result = engine.scan_file(path)
 
-    sig_db.close()
+    if sig_db:
+        sig_db.close()
 
     _render_scan_file_result(result, json_output)
 
@@ -222,6 +268,9 @@ def cmd_scan_file(
         print_warning("Ameaça crítica detectada! Considere quarentenar:")
         console.print(f"  [cyan]ekp quarantine list[/cyan]")
 
+    # Arquivo que não deu pra ler não pode sair com o código de "limpo".
+    if result.verdict == ScanVerdict.ERROR:
+        raise typer.Exit(2)
     raise typer.Exit(1 if result.is_threat else 0)
 
 
@@ -308,7 +357,9 @@ def _run_scan_via_ipc(client, scan_label: str, paths: Optional[list[str]]) -> Sc
     progresso a cada evento 'progress'. Lança ConnectionError se o daemon
     cair no meio (chamador cai pro scan local direto)."""
     ipc_cmd = _STREAM_CMD[scan_label]
-    kwargs  = {"paths": paths} if scan_label == "paths" else {}
+    kwargs  = (
+        {"paths": [_absolute(x) for x in paths]} if scan_label == "paths" else {}
+    )
 
     with _scan_progress() as progress:
         task = progress.add_task("", total=None)
@@ -336,6 +387,16 @@ def _run_scan(
     cfg.load()
     client = ipc_client(cfg, timeout=300.0)
 
+    # Path pedido por nome que o usuário não lê: avisa e sai com 2, em vez de
+    # "nenhuma ameaça" (ou traceback).
+    denied = [x for x in (paths or []) if not _can_read(x)]
+    for x in denied:
+        print_error(f"Sem permissão para ler {x} (use sudo).")
+    if denied:
+        paths = [x for x in paths if x not in denied]
+        if not paths:
+            raise typer.Exit(2)
+
     report = None
     if client is not None:
         try:
@@ -360,7 +421,8 @@ def _run_scan(
                 report = engine.scan_paths(paths, recursive=True, progress_cb=on_progress)
                 report.scan_type = scan_label
 
-        sig_db.close()
+        if sig_db:
+            sig_db.close()
 
     if json_output:
         import json
@@ -369,7 +431,7 @@ def _run_scan(
         # ameaça) — achado real ao escrever o teste de streaming: o `return`
         # aqui saía antes do `if report.threats_found: raise typer.Exit(1)`
         # abaixo, então `--json` sempre retornava 0 mesmo com ameaça achada.
-        raise typer.Exit(1 if report.threats_found else 0)
+        raise typer.Exit(1 if report.threats_found else 2 if denied else 0)
 
     console.print()
 
@@ -388,6 +450,8 @@ def _run_scan(
 
     if report.threats_found:
         raise typer.Exit(1)
+    if denied:
+        raise typer.Exit(2)
 
 
 @scan_app.command("quick")
@@ -432,6 +496,8 @@ def cmd_scan_signatures(
 ) -> None:
     """Exibe informações sobre o banco de assinaturas."""
     cfg, _, sig_db = _build_engine(config)
+    if sig_db is None:
+        raise typer.Exit(2)
 
     meta  = sig_db.meta()
     count = sig_db.count()
