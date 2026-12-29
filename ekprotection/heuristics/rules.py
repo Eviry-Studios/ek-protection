@@ -570,19 +570,36 @@ def _exfil_net_other(buf: bytes) -> tuple[bool, bool]:
 # é comum). `Login Data` aceita aspas depois (`"…/Login Data"`) e `Login\ Data`.
 _BROWSER_FILE = (
     rb'(?:(?:google-chrome|chromium|BraveSoftware/Brave-Browser|microsoft-edge'
-    rb'|opera|vivaldi)(?:-(?:beta|unstable|dev))?'
+    rb'|opera|vivaldi)(?:-(?:beta|unstable|dev|developer|snapshot))?'
     rb'(?:/(?:Default|Profile[ \\]{1,2}\d{1,3}|Guest[ \\]{1,2}Profile'
     rb'|System[ \\]{1,2}Profile))?/'
-    rb'(?:Login(?: |\\ )Data(?: For Account)?|Cookies|Web(?: |\\ )Data|Local(?: |\\ )State)'
+    # Rodada 2026-12-29: desde o Chrome 96 os cookies ficam em `Network/Cookies`
+    # (o `Default/Cookies` de 22/12 é o caminho antigo)
+    rb'(?:Login(?: |\\ )Data(?: For Account)?|(?:Network/)?Cookies|Web(?: |\\ )Data'
+    rb'|Local(?: |\\ )State)'
     rb'(?:-journal)?["\']?(?![\w.-])'
-    rb'|\.mozilla/(?:firefox/)?[\w. -]{1,64}/(?:logins\.json|key[34]\.db|cookies\.sqlite)(?![\w.-])'
+    # Firefox e derivados (o XDG `~/.config/mozilla` vale desde o Firefox 147)
+    rb'|\.(?:mozilla|config/mozilla|librewolf|waterfox|thunderbird)/(?:firefox/)?[\w. -]{1,64}/'
+    rb'(?:logins\.json|key[34]\.db|cookies\.sqlite)(?![\w.-])'
     rb'|(?<![\w.-])(?:logins\.json|key4\.db)(?![\w.-]))'
 )
 # a pasta de perfil inteira (`~/.mozilla`, `~/.config/google-chrome`)
+# Rodada 2026-12-29: Opera, Vivaldi, as variantes -beta/-unstable, Flatpak, Snap,
+# `~/.config/mozilla` (XDG), LibreWolf, Waterfox e Thunderbird entram também.
+_BROWSER_DIR_NAMES = (
+    rb'(?:\.(?:mozilla(?:/firefox)?|config/mozilla(?:/firefox)?|librewolf|waterfox|thunderbird'
+    rb'|config/(?:google-chrome(?:-(?:beta|unstable))?|chromium'
+    rb'|microsoft-edge(?:-(?:beta|dev))?|opera(?:-(?:beta|developer))?'
+    rb'|vivaldi(?:-snapshot)?|BraveSoftware(?:/Brave-Browser)?)'
+    rb'|var/app/(?:org\.mozilla\.(?:firefox|Thunderbird)|com\.google\.Chrome'
+    rb'|org\.chromium\.Chromium|com\.brave\.Browser|com\.microsoft\.Edge'
+    rb'|com\.opera\.Opera|com\.vivaldi\.Vivaldi|io\.gitlab\.librewolf-community'
+    rb'|net\.waterfox\.waterfox)'
+    rb')|snap/(?:chromium|firefox|brave|opera)/common'
+    rb'(?:/(?:chromium|opera|BraveSoftware(?:/Brave-Browser)?))?)'
+)
 _BROWSER_DIR = (
-    rb'(?:(?<=[ \t"\'=/])\.(?:mozilla(?:/firefox)?'
-    rb'|config/(?:google-chrome|chromium|microsoft-edge|BraveSoftware(?:/Brave-Browser)?))'
-    rb'(?:/\*?)?(?![\w./*-]))'
+    rb'(?:(?<=[ \t"\'=/])' + _BROWSER_DIR_NAMES + rb'(?:/\*?)?(?![\w./*-]))'
 )
 
 
@@ -649,9 +666,7 @@ _RE_CRED_REMOTE    = re.compile(rb'[ \t]["\']?[\w.-]{1,64}@[\w.-]{1,253}:')
 # pasta de perfil de navegador inteira (`~/.mozilla`, `~/.config/google-chrome`):
 # copiar para outro host por scp/rsync é backup/migração de perfil, como o
 # letsencrypt inteiro; só HTTP/netcat contam (os arquivos de senha contam sempre)
-_RE_BROWSER_DIR_ONLY = re.compile(
-    rb'\.(?:mozilla(?:/firefox)?|config/(?:google-chrome|chromium|microsoft-edge'
-    rb'|BraveSoftware(?:/Brave-Browser)?))(?:/\*?)?', re.I)
+_RE_BROWSER_DIR_ONLY = re.compile(_BROWSER_DIR_NAMES + rb'(?:/\*?)?', re.I)
 _RE_CRED_COPY      = re.compile(rb'^[ \t]*(?:sudo[ \t]+)?(?:scp|rsync|sftp)[ \t]')
 
 
