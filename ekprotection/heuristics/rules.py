@@ -570,19 +570,36 @@ def _exfil_net_other(buf: bytes) -> tuple[bool, bool]:
 # é comum). `Login Data` aceita aspas depois (`"…/Login Data"`) e `Login\ Data`.
 _BROWSER_FILE = (
     rb'(?:(?:google-chrome|chromium|BraveSoftware/Brave-Browser|microsoft-edge'
-    rb'|opera|vivaldi)(?:-(?:beta|unstable|dev))?'
+    rb'|opera|vivaldi)(?:-(?:beta|unstable|dev|developer|snapshot))?'
     rb'(?:/(?:Default|Profile[ \\]{1,2}\d{1,3}|Guest[ \\]{1,2}Profile'
     rb'|System[ \\]{1,2}Profile))?/'
-    rb'(?:Login(?: |\\ )Data(?: For Account)?|Cookies|Web(?: |\\ )Data|Local(?: |\\ )State)'
+    # Rodada 2026-12-29: desde o Chrome 96 os cookies ficam em `Network/Cookies`
+    # (o `Default/Cookies` de 22/12 é o caminho antigo)
+    rb'(?:Login(?: |\\ )Data(?: For Account)?|(?:Network/)?Cookies|Web(?: |\\ )Data'
+    rb'|Local(?: |\\ )State)'
     rb'(?:-journal)?["\']?(?![\w.-])'
-    rb'|\.mozilla/(?:firefox/)?[\w. -]{1,64}/(?:logins\.json|key[34]\.db|cookies\.sqlite)(?![\w.-])'
+    # Firefox e derivados (o XDG `~/.config/mozilla` vale desde o Firefox 147)
+    rb'|\.(?:mozilla|config/mozilla|librewolf|waterfox|thunderbird)/(?:firefox/)?[\w. -]{1,64}/'
+    rb'(?:logins\.json|key[34]\.db|cookies\.sqlite)(?![\w.-])'
     rb'|(?<![\w.-])(?:logins\.json|key4\.db)(?![\w.-]))'
 )
 # a pasta de perfil inteira (`~/.mozilla`, `~/.config/google-chrome`)
+# Rodada 2026-12-29: Opera, Vivaldi, as variantes -beta/-unstable, Flatpak, Snap,
+# `~/.config/mozilla` (XDG), LibreWolf, Waterfox e Thunderbird entram também.
+_BROWSER_DIR_NAMES = (
+    rb'(?:\.(?:mozilla(?:/firefox)?|config/mozilla(?:/firefox)?|librewolf|waterfox|thunderbird'
+    rb'|config/(?:google-chrome(?:-(?:beta|unstable))?|chromium'
+    rb'|microsoft-edge(?:-(?:beta|dev))?|opera(?:-(?:beta|developer))?'
+    rb'|vivaldi(?:-snapshot)?|BraveSoftware(?:/Brave-Browser)?)'
+    rb'|var/app/(?:org\.mozilla\.(?:firefox|Thunderbird)|com\.google\.Chrome'
+    rb'|org\.chromium\.Chromium|com\.brave\.Browser|com\.microsoft\.Edge'
+    rb'|com\.opera\.Opera|com\.vivaldi\.Vivaldi|io\.gitlab\.librewolf-community'
+    rb'|net\.waterfox\.waterfox)'
+    rb')|snap/(?:chromium|firefox|brave|opera)/common'
+    rb'(?:/(?:chromium|opera|BraveSoftware(?:/Brave-Browser)?))?)'
+)
 _BROWSER_DIR = (
-    rb'(?:(?<=[ \t"\'=/])\.(?:mozilla(?:/firefox)?'
-    rb'|config/(?:google-chrome|chromium|microsoft-edge|BraveSoftware(?:/Brave-Browser)?))'
-    rb'(?:/\*?)?(?![\w./*-]))'
+    rb'(?:(?<=[ \t"\'=/])' + _BROWSER_DIR_NAMES + rb'(?:/\*?)?(?![\w./*-]))'
 )
 
 
@@ -649,9 +666,8 @@ _RE_CRED_REMOTE    = re.compile(rb'[ \t]["\']?[\w.-]{1,64}@[\w.-]{1,253}:')
 # pasta de perfil de navegador inteira (`~/.mozilla`, `~/.config/google-chrome`):
 # copiar para outro host por scp/rsync é backup/migração de perfil, como o
 # letsencrypt inteiro; só HTTP/netcat contam (os arquivos de senha contam sempre)
-_RE_BROWSER_DIR_ONLY = re.compile(
-    rb'\.(?:mozilla(?:/firefox)?|config/(?:google-chrome|chromium|microsoft-edge'
-    rb'|BraveSoftware(?:/Brave-Browser)?))(?:/\*?)?', re.I)
+_RE_BROWSER_DIR_ONLY = re.compile(_BROWSER_DIR_NAMES + rb'(?:/\*?)?', re.I)
+_RE_BROWSER_FILE_ONLY = re.compile(_BROWSER_FILE, re.I)
 _RE_CRED_COPY      = re.compile(rb'^[ \t]*(?:sudo[ \t]+)?(?:scp|rsync|sftp)[ \t]')
 
 
@@ -747,6 +763,46 @@ def _line_around(buf: bytes, start: int, end: int) -> tuple[bytes, bytes]:
     return head, buf[end:end + _CRED_WINDOW].split(b'\n', 1)[0]
 
 
+# Rodada 2026-12-31 (rotina #25): `cp "…/Login Data" /tmp/x.db` numa linha e
+# `curl -F f=@/tmp/x.db` em outra não geravam alerta (item "ainda passa" de
+# 22/12). A cópia local (`cp`, `install`, `rsync` sem `user@host:`,
+# `sqlite3 … ".backup X"`) vale como o pacote: o destino passa a ser a
+# credencial, só para HTTP/netcat. A credencial precisa ser a ORIGEM (único
+# argumento antes dela); `cp .env.example .env` não casa.
+_RE_CRED_COPY_HEAD = re.compile(
+    rb'^[ \t]*(?:sudo[ \t]+)?(?:/(?:usr/)?bin/)?(?:cp|install|rsync)[ \t]{1,4}'
+    rb'(?:-[\w=.-]{1,40}[ \t]{1,4}(?:\d{3,4}[ \t]{1,4})?){0,6}["\']?[^\s"\';|&<>]{0,128}$'
+)
+_RE_CRED_COPY_DEST = re.compile(
+    rb'^["\']?[ \t]{1,4}(?:-[\w=.-]{1,40}[ \t]{1,4}){0,3}["\']?([^\s"\';|&<>@:]{4,128})(?=["\']?(?:[ \t]|$))'
+)
+_RE_CRED_SQLITE_HEAD = re.compile(
+    rb'^[ \t]*(?:sudo[ \t]+)?(?:/(?:usr/)?bin/)?sqlite3[ \t]{1,4}(?:-[\w-]{1,20}[ \t]{1,4}){0,3}["\']?[^\s"\';|&<>]{0,128}$'
+)
+_RE_CRED_SQLITE_DEST = re.compile(
+    rb'^["\']?[ \t]{1,4}["\']?\.(?:backup|clone|save)[ \t]{1,4}(?:main[ \t]{1,4})?'
+    rb'["\']?([^\s"\';|&<>@:]{4,128})'
+)
+
+
+def _copy_name(head: bytes, cred: bytes, tail: bytes) -> Optional[bytes]:
+    cut = max(head.rfind(b';'), head.rfind(b'&'), head.rfind(b'|'))
+    segment = head[cut + 1:]
+    found = None
+    if _RE_CRED_COPY_HEAD.match(segment):
+        found = _RE_CRED_COPY_DEST.match(tail)
+    elif _RE_CRED_SQLITE_HEAD.match(segment):
+        found = _RE_CRED_SQLITE_DEST.match(tail)
+    if not found:
+        return None
+    name = found.group(1)
+    if name.endswith(b'/'):
+        # pasta de destino: o arquivo copiado ganha o nome que tinha (só arquivo de navegador)
+        leaf = cred.rstrip(b'"\'').rsplit(b'/', 1)[-1]
+        name = name + leaf if _RE_BROWSER_FILE_ONLY.fullmatch(cred) else name.rstrip(b'/')
+    return name if len(name) >= 4 else None
+
+
 def _archive_name(head: bytes, cred: bytes, tail: bytes) -> Optional[bytes]:
     cut = max(head.rfind(b';'), head.rfind(b'&'), head.rfind(b'|'))
     command = head[cut + 1:] + cred + tail
@@ -781,9 +837,12 @@ def _exfil_server_cred(buf: bytes) -> "Optional[re.Match[bytes]]":
         if len(archives) >= _MAX_ARCHIVES:
             continue
         head, tail = _line_around(buf, m.start(), m.end())
-        if b'tar' not in head and b'zip' not in head:
+        if (b'tar' not in head and b'zip' not in head and b'cp' not in head
+                and b'install' not in head and b'rsync' not in head
+                and b'sqlite3' not in head):
             continue
-        name = _archive_name(head, m.group(), tail)
+        name = (_archive_name(head, m.group(), tail)
+                or _copy_name(head, m.group(), tail))
         if (name and name not in archives
                 and not _RE_CRED_EXCLUDED.search(head[-_CRED_ARG_SPAN:])):
             archives.add(name)
