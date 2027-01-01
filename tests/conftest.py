@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -95,3 +96,35 @@ def staging_tmp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(scan_engine, "_SUSPICIOUS_DIRS",
                         set(scan_engine._SUSPICIOUS_DIRS) | {prefix})
     return tmp_path
+
+
+_AREAS_TEMP = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/")
+
+
+@pytest.fixture
+def tmp_fora_de_area_temp(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Diretório temporário que NÃO está em /tmp, /var/tmp, /dev/shm nem /run/user.
+
+    Para testes que esperam veredito LIMPO num script: dentro de área temporária
+    o scanner marca o arquivo como "executável em diretório suspeito" (regra do
+    produto, correta). O conftest já manda os temporários para fora de /tmp, mas
+    quem roda com ``--basetemp=/tmp/...`` ou com ``TMPDIR``/``EKP_TEST_TMPDIR``
+    dentro de /tmp (caso da rodada na VPS em 31/12/2026) via esses testes falharem
+    conforme o ambiente. Aqui o caminho é garantido em vez de herdado.
+    """
+    base = tmp_path_factory.mktemp("fora_tmp")
+    if not (str(base.resolve()) + "/").startswith(_AREAS_TEMP):
+        yield base
+        return
+    alt_root = _REPO_ROOT / "pytest-tmp" / "fora-de-tmp"
+    alt_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if (str(alt_root.resolve()) + "/").startswith(_AREAS_TEMP):
+        pytest.skip(f"sem diretório fora de área temporária ({alt_root}); "
+                    "rode com o repositório fora de /tmp")
+    import shutil
+    import tempfile
+    path = Path(tempfile.mkdtemp(prefix="t-", dir=alt_root))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)

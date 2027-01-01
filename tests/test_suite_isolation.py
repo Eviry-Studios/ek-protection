@@ -28,6 +28,20 @@ def _under_system_tmp(p: str | Path) -> bool:
     return any(s == d or s.startswith(d + "/") for d in _SYSTEM_TMP)
 
 
+@pytest.fixture(autouse=True)
+def _pula_se_basetemp_pedido_em_tmp(request: pytest.FixtureRequest) -> None:
+    """Quem passa ``--basetemp=/tmp/...`` escolheu a área temporária de propósito.
+
+    O conftest respeita o pedido (ver "a menos que --basetemp seja passado"), então
+    estas guardas não têm o que conferir: pulam em vez de falhar conforme o
+    ambiente (VPS, 31/12/2026). Se o redirecionamento do conftest quebrar, o
+    basetemp continua vazio/padrão e a guarda segue falhando.
+    """
+    base = request.config.option.basetemp
+    if base and _under_system_tmp(str(base)):
+        pytest.skip(f"--basetemp em área temporária do sistema ({base})")
+
+
 # Olha onde a pessoa pôs o clone / EKP_TEST_TMPDIR, e não o que o conftest
 # calculou: se o redirecionamento quebrar, a guarda continua falhando.
 needs_dir_outside_tmp = pytest.mark.skipif(
