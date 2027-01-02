@@ -632,18 +632,47 @@ _RE_SERVER_CRED = re.compile(
 # Sem nenhum destes no arquivo não há por onde sair (atalho barato).
 _RE_CRED_SENDER = re.compile(
     rb'\b(?:curl|wget|nc|ncat|netcat|socat|scp|rsync|sftp|requests|httpx|urlopen)\b'
-    rb'|/dev/(?:tcp|udp)/',
+    rb'|/dev/(?:tcp|udp)/'
+    # Rodada 2027-01-02: e-mail, nuvem (rclone, aws s3, gsutil, s3cmd), TLS, socket
+    rb'|\b(?:mail|mailx|s-nail|sendmail|msmtp|ssmtp|mutt|mpack|rclone|gsutil|s3cmd|s_client|sendall)\b'
+    rb'|\baws[ \t]+s3',
 )
 _CRED_WINDOW = 256  # bytes olhados antes/depois, na mesma linha: custo constante
 _RE_CRED_EXCLUDED  = re.compile(rb'(?:--exclude(?:-from)?|-x)[ \t=]{1,4}["\']?[^\s"\']*$')
 _RE_CRED_FILE_ARG  = re.compile(
     rb'(?:(?:^|[ \t="\'])@["\']?'
+    rb'|--data-urlencode[ \t=]{1,4}["\']?[\w.-]{0,40}@["\']?'
     rb'|(?:^|[ \t])(?:-[a-zA-Z]{0,6}T|--upload-file|--post-file|--body-file)[ \t=]{0,4}["\']?)'
     rb'[^\s"\'@:=<>|;&]*$'
 )
 _RE_CRED_STDIN_ARG = re.compile(rb'(?:^|[ \t])<[ \t]{0,4}["\']?[^\s"\'<>|;&]*$')
 _RE_CRED_HTTP      = re.compile(rb'\b(?:curl|wget)\b')
-_RE_CRED_NETCAT    = re.compile(rb'\b(?:nc|ncat|netcat|socat)\b')
+_RE_CRED_NETCAT    = re.compile(
+    rb'\b(?:nc|ncat|netcat|socat|mail|mailx|s-nail|sendmail|msmtp|ssmtp|mutt)\b'
+    rb'|\bopenssl[ \t]+s_client\b'
+)
+# anexo por e-mail: `mutt -a X`, `mailx -A X`, `mpack -s x X`
+_RE_CRED_MAIL_ATTACH = re.compile(rb'(?:^|[ \t])-[aA][ \t]{1,4}["\']?[^\s"\']*$')
+_RE_CRED_MAIL_CMD    = re.compile(rb'\b(?:mutt|mailx|s-nail|mail|mpack)\b')
+# `cat X | mail -s x a@b`
+_RE_CRED_PIPE_MAIL = re.compile(rb'\|[ \t]{0,8}(?:mail|mailx|s-nail|sendmail|msmtp|ssmtp|mutt)\b')
+# cópia para a nuvem: `rclone copy X remote:`, `aws s3 cp X s3://`, `gsutil cp X gs://`
+_RE_CRED_CLOUD = re.compile(
+    rb'^[ \t]*(?:sudo[ \t]+)?(?:/(?:usr/)?bin/)?'
+    rb'(?:rclone[ \t]{1,4}(?:-[\w=.-]{1,40}[ \t]{1,4}){0,4}(?:copy|copyto|sync|move|moveto)'
+    rb'|aws[ \t]{1,4}s3(?:api)?[ \t]{1,4}(?:cp|mv|sync|put-object)'
+    rb'|gsutil[ \t]{1,4}(?:-[\w=.-]{1,40}[ \t]{1,4}){0,3}(?:cp|mv|rsync)'
+    rb'|s3cmd[ \t]{1,4}(?:-[\w=.-]{1,40}[ \t]{1,4}){0,3}(?:put|sync)'
+    rb'|mc[ \t]{1,4}(?:cp|mirror))'
+    rb'[ \t]{1,4}(?:-[\w=.-]{1,40}[ \t]{1,4}){0,6}["\']?[^\s"\';|&<>]{0,128}$'
+)
+_RE_CRED_CLOUD_DEST = re.compile(
+    rb'^["\']?[ \t]{1,4}["\']?(?:(?:s3|gs|az|b2|swift)://\w|[A-Za-z][\w.-]{0,39}:(?!//)[\w./-]{0,128}(?:[ \t]|$))'
+)
+# `curl -d "$(< X)"`
+_RE_CRED_LT_SUBST = re.compile(rb'^[ \t]*<[ \t]{0,4}["\']?[^\s"\';|&<>]*$')
+# `curl "https://h/u?d=$(base64 X)"`
+_RE_CRED_URL_SUBST = re.compile(rb'[?&][\w.-]{1,40}=["\']?(?:\$\(|`)$')
 # comando que despeja o conteúdo do arquivo (o início do trecho do pipeline)
 _RE_CRED_READER    = re.compile(
     rb'^[ \t]*(?:sudo[ \t]+)?(?:/(?:usr/)?bin/)?'
@@ -660,7 +689,11 @@ _RE_CRED_DATA_SUBST = re.compile(
     rb'(?:-d|--data(?:-binary|-raw|-urlencode)?|-F|--form|--post-data)'
     rb'[ \t=]{0,4}["\']?(?:[\w.-]{1,40}=)?(?:\$\(|`)$'
 )
-_RE_CRED_PY_SEND   = re.compile(rb'\b(?:requests|httpx)\.(?:post|put|patch)[ \t]*\(')
+_RE_CRED_PY_SEND   = re.compile(
+    rb'\b(?:requests|httpx)\.(?:post|put|patch)[ \t]*\('
+    rb'|\burllib\.request\.(?:urlopen|Request)[ \t]*\('
+    rb'|\.send(?:all)?[ \t]*\('
+)
 _RE_CRED_PY_OPEN   = re.compile(rb'\bopen[ \t]*\([^()\n]{0,120}$')
 _RE_CRED_REMOTE    = re.compile(rb'[ \t]["\']?[\w.-]{1,64}@[\w.-]{1,253}:')
 # pasta de perfil de navegador inteira (`~/.mozilla`, `~/.config/google-chrome`):
@@ -692,7 +725,11 @@ def _cred_leaves(head: bytes, cred: bytes, tail: bytes, copy: bool = True) -> bo
     if (http and (b'@' in end or b'-' in end)
             and _RE_CRED_FILE_ARG.search(end) and _RE_CRED_HTTP.search(head)):
         return True
-    # 2. nc host porta < X
+    # 1b. mutt -a X / mailx -A X
+    if (b'-' in end and _RE_CRED_MAIL_ATTACH.search(end)
+            and _RE_CRED_MAIL_CMD.search(head)):
+        return True
+    # 2. nc host porta < X  (também mail/sendmail/mutt e openssl s_client)
     if b'<' in end and _RE_CRED_STDIN_ARG.search(end) and _RE_CRED_NETCAT.search(head):
         return True
     # 3. requests.post(..., files={'f': open('X')})
@@ -709,20 +746,33 @@ def _cred_leaves(head: bytes, cred: bytes, tail: bytes, copy: bool = True) -> bo
             and not _RE_BROWSER_DIR_ONLY.fullmatch(cred)
             and _RE_CRED_COPY.match(segment) and _RE_CRED_REMOTE.search(tail)):
         return True
+    # 4b. rclone/aws s3/gsutil X destino-na-nuvem: mesmas exceções do scp
+    if (copy and not cred.lower().startswith(b'.env')
+            and cred.lower().rstrip(b'/*') != b'/etc/letsencrypt'
+            and not _RE_BROWSER_DIR_ONLY.fullmatch(cred)
+            and _RE_CRED_CLOUD.match(segment) and _RE_CRED_CLOUD_DEST.match(tail)):
+        return True
+    # 6b. curl -d "$(< X)"
+    if (http and _RE_CRED_LT_SUBST.match(segment)
+            and (_RE_CRED_DATA_SUBST.search(head[:cut + 1][-_CRED_ARG_SPAN:])
+                 or _RE_CRED_URL_SUBST.search(head[:cut + 1][-_CRED_ARG_SPAN:]))
+            and _RE_CRED_HTTP.search(head[:cut + 1])):
+        return True
     reader = _RE_CRED_READER.match(segment)
     if not reader:
         return False
-    # 5. cat X | nc …  /  cat X | curl -d @-
+    # 5. cat X | nc …  /  cat X | curl -d @-  /  cat X | mail
     if b'|' in tail or b'>' in tail:
         pipeline = tail.split(b';', 1)[0].split(b'&&', 1)[0].split(b'||', 1)[0]
-        if _RE_CRED_PIPE_OUT.search(pipeline):
+        if _RE_CRED_PIPE_OUT.search(pipeline) or _RE_CRED_PIPE_MAIL.search(pipeline):
             return True
     # 6. curl -d "$(cat X)" — só leitor do arquivo inteiro: `$(grep TOKEN .env)`
     #    é como script legítimo pega o próprio token para autenticar.
     if not (http and reader.group(1)):
         return False
     before = head[:cut + 1]
-    return bool(_RE_CRED_DATA_SUBST.search(before[-_CRED_ARG_SPAN:])
+    return bool((_RE_CRED_DATA_SUBST.search(before[-_CRED_ARG_SPAN:])
+                 or _RE_CRED_URL_SUBST.search(before[-_CRED_ARG_SPAN:]))
                 and _RE_CRED_HTTP.search(before))
 
 
